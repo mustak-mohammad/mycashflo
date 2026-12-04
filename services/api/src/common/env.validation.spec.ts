@@ -31,6 +31,30 @@ describe('validateEnvironment - Startup Environment Validation', () => {
     );
   });
 
+  it('should allow DIRECT_DATABASE_URL to be omitted at runtime', () => {
+    const validated = validateEnvironment(validConfig);
+    expect(validated.DIRECT_DATABASE_URL).toBeUndefined();
+  });
+
+  it('should accept valid DIRECT_DATABASE_URL when supplied', () => {
+    const directUrl = 'postgres://user:pass@ep-direct.aws.neon.tech/mycashflo?sslmode=require';
+    const validated = validateEnvironment({ ...validConfig, DIRECT_DATABASE_URL: directUrl });
+    expect(validated.DIRECT_DATABASE_URL).toBe(directUrl);
+  });
+
+  it('should fail when DIRECT_DATABASE_URL has invalid protocol without leaking secret', () => {
+    const badDirect = 'mysql://root:DIRECT_SECRET_PW@localhost/db';
+    try {
+      validateEnvironment({ ...validConfig, DIRECT_DATABASE_URL: badDirect });
+      expect.fail('Should have thrown EnvironmentValidationError');
+    } catch (err: any) {
+      expect(err.message).toContain(
+        'DIRECT_DATABASE_URL must be a valid PostgreSQL connection URI starting with postgresql:// or postgres://',
+      );
+      expect(err.message).not.toContain('DIRECT_SECRET_PW');
+    }
+  });
+
   it('should fail when JWT_ACCESS_SECRET is missing or too short', () => {
     const invalidConfig = { ...validConfig, JWT_ACCESS_SECRET: 'short' };
     expect(() => validateEnvironment(invalidConfig)).toThrow(

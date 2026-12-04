@@ -10,6 +10,7 @@ import { parseIntegrationEncryptionKey } from './secret-encryption.util.js';
 
 export interface ValidatedEnvironment {
   DATABASE_URL: string;
+  DIRECT_DATABASE_URL?: string;
   JWT_ACCESS_SECRET: string;
   JWT_REFRESH_SECRET: string;
   PORT?: number;
@@ -32,6 +33,19 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     errors.push('DATABASE_URL is required (must be a valid PostgreSQL connection string)');
   } else if (!dbUrl.startsWith('postgresql://') && !dbUrl.startsWith('postgres://')) {
     errors.push('DATABASE_URL must be a valid PostgreSQL connection URI starting with postgresql:// or postgres://');
+  }
+
+  // 1b. DIRECT_DATABASE_URL (optional at runtime; used by Prisma CLI for direct unpooled migrations)
+  const directDbUrl = config.DIRECT_DATABASE_URL;
+  if (directDbUrl !== undefined && directDbUrl !== null && String(directDbUrl).trim() !== '') {
+    if (
+      typeof directDbUrl !== 'string' ||
+      (!directDbUrl.trim().startsWith('postgresql://') && !directDbUrl.trim().startsWith('postgres://'))
+    ) {
+      errors.push(
+        'DIRECT_DATABASE_URL must be a valid PostgreSQL connection URI starting with postgresql:// or postgres://',
+      );
+    }
   }
 
   // 2. JWT_ACCESS_SECRET
