@@ -7,6 +7,7 @@ import { customersApi } from '../api/customers'
 import { promptsApi } from '../api/prompts'
 import { isPromptCompatibleWithCallType } from '../utils/promptCategories'
 import { useToast } from '../store/ToastContext'
+import { useAuth } from '../store/AuthContext'
 import { extractSafeErrorMessage } from '../utils/safeError'
 import type { Customer, VoiceSessionToken, VoicePrompt, ConversationStage, CallOutcome, CallType, StructuredCallSummary } from '../types'
 
@@ -47,6 +48,8 @@ function formatSec(s: number): string {
 
 export default function VoicePage() {
   const toast = useToast()
+  const { user } = useAuth()
+  const isAgent = user?.role === 'AGENT'
   const [status, setStatus] = useState<AgentStatus>('idle')
   const statusRef = useRef<AgentStatus>('idle')
   const endTimeoutRef = useRef<any>(null)
@@ -104,11 +107,22 @@ export default function VoicePage() {
   const [extractedData, setExtractedData] = useState<Record<string, any>>({})
   const [turnCount, setTurnCount] = useState<number>(0)
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
+  const sessionIdRef = useRef<string | undefined>(undefined)
   const [egressId, setEgressId] = useState<string | undefined>(undefined)
+  const egressIdRef = useRef<string | undefined>(undefined)
+  const [sessionError, setSessionError] = useState<string | null>(null)
   const [recordingError, setRecordingError] = useState<string | null>(null)
   const [recordingStatus, setRecordingStatus] = useState<'idle' | 'recording' | 'saving' | 'saved' | 'failed'>('idle')
   const pendingAudioBlobRef = useRef<Blob | null>(null)
   const [isRetryingUpload, setIsRetryingUpload] = useState<boolean>(false)
+  const isMountedRef = useRef<boolean>(true)
+  const sessionEpochRef = useRef<number>(0)
+  const endedEpochsRef = useRef<Set<number>>(new Set())
+  const stoppedEgressIdsRef = useRef<Set<string>>(new Set())
+  const stoppingEgressIdsRef = useRef<Set<string>>(new Set())
+  const pendingStopEgressRef = useRef<{ egressId: string; callSessionId?: string; epoch?: number } | null>(null)
+  const [pendingStopEgress, setPendingStopEgress] = useState<{ egressId: string; callSessionId?: string; epoch?: number } | null>(null)
+  const [isRetryingStop, setIsRetryingStop] = useState<boolean>(false)
 
   // Document Delivery Live State
   const [isCancellingDelivery, setIsCancellingDelivery] = useState<boolean>(false)
@@ -257,12 +271,126 @@ export default function VoicePage() {
     }
   }, [status])
 
-  // Clean up media on unmount
+  // Clean up media, LiveKit room, and any active egress recording on unmount
   useEffect(() => {
+    isMountedRef.current = true
     return () => {
+      isMountedRef.current = false
+      endedEpochsRef.current.add(sessionEpochRef.current)
       stopMediaStream()
+      cleanupRecognition()
+      if (roomRef.current) {
+        try {
+          roomRef.current.disconnect()
+        } catch (_) {}
+        roomRef.current = null
+      }
+      if (egressIdRef.current) {
+        void stopEgressIdempotently(egressIdRef.current, sessionIdRef.current)
+      }
+      if (
+        pendingStopEgressRef.current &&
+        pendingStopEgressRef.current.egressId !== egressIdRef.current
+      ) {
+        const pending = pendingStopEgressRef.current
+        void stopEgressIdempotently(pending.egressId, pending.callSessionId, pending.epoch)
+      }
     }
   }, [])
+
+  function isDefinitiveAlreadyStoppedError(httpStatus: number | undefined, message: string): boolean {
+    const normalized = (message || '').toLowerCase()
+    if (/already\s*(stopped|ended|completed|finished)|not\s*(active|running)/i.test(normalized)) {
+      return true
+    }
+    return (
+      (httpStatus === 404 || httpStatus === 409) &&
+      /egress|recording/i.test(normalized) &&
+      /stopped|ended|completed|complete|not found|finished/i.test(normalized)
+    )
+  }
+
+  async function stopEgressIdempotently(
+    targetEgressId?: string,
+    targetCallSessionId?: string,
+    expectedEpoch?: number,
+  ): Promise<boolean> {
+    if (
+      !targetEgressId ||
+      stoppedEgressIdsRef.current.has(targetEgressId) ||
+      stoppingEgressIdsRef.current.has(targetEgressId)
+    ) {
+      return true
+    }
+    stoppingEgressIdsRef.current.add(targetEgressId)
+    try {
+      await voiceApi.stopRecording({
+        egressId: targetEgressId,
+        ...(targetCallSessionId ? { callSessionId: targetCallSessionId } : {}),
+      })
+      stoppedEgressIdsRef.current.add(targetEgressId)
+      if (pendingStopEgressRef.current?.egressId === targetEgressId) {
+        pendingStopEgressRef.current = null
+      }
+      if (isMountedRef.current && (expectedEpoch === undefined || sessionEpochRef.current === expectedEpoch)) {
+        setPendingStopEgress((prev) => (prev?.egressId === targetEgressId ? null : prev))
+        setRecordingError((prev) =>
+          prev && (/failed to stop recording/i.test(prev) || /while stopping/i.test(prev)) ? null : prev,
+        )
+      }
+      return true
+    } catch (err: any) {
+      const httpStatus = err?.response?.status
+      const msg = extractSafeErrorMessage(err, 'Failed to stop recording')
+      if (isDefinitiveAlreadyStoppedError(httpStatus, msg)) {
+        stoppedEgressIdsRef.current.add(targetEgressId)
+        if (pendingStopEgressRef.current?.egressId === targetEgressId) {
+          pendingStopEgressRef.current = null
+        }
+        if (isMountedRef.current && (expectedEpoch === undefined || sessionEpochRef.current === expectedEpoch)) {
+          setPendingStopEgress((prev) => (prev?.egressId === targetEgressId ? null : prev))
+        }
+        return true
+      }
+
+      const shouldSurface =
+        isMountedRef.current &&
+        (expectedEpoch === undefined || sessionEpochRef.current === expectedEpoch)
+      if (httpStatus === 401 || httpStatus === 403) {
+        if (pendingStopEgressRef.current?.egressId === targetEgressId) {
+          pendingStopEgressRef.current = null
+        }
+        if (shouldSurface) {
+          setPendingStopEgress((prev) => (prev?.egressId === targetEgressId ? null : prev))
+          setRecordingError(`Recording authorization denied while stopping: ${msg}`)
+        }
+      } else {
+        const retryTarget = { egressId: targetEgressId, callSessionId: targetCallSessionId, epoch: expectedEpoch }
+        pendingStopEgressRef.current = retryTarget
+        if (shouldSurface) {
+          setPendingStopEgress(retryTarget)
+          setRecordingError(`Failed to stop recording: ${msg}`)
+        }
+      }
+      console.warn('Failed to stop recording:', msg)
+      return false
+    } finally {
+      stoppingEgressIdsRef.current.delete(targetEgressId)
+    }
+  }
+
+  async function handleRetryStopRecording() {
+    const target = pendingStopEgress || pendingStopEgressRef.current
+    if (!target) return
+    setIsRetryingStop(true)
+    try {
+      await stopEgressIdempotently(target.egressId, target.callSessionId, target.epoch)
+    } finally {
+      if (isMountedRef.current) {
+        setIsRetryingStop(false)
+      }
+    }
+  }
 
   function cleanupRecognition() {
     if (restartTimerRef.current) {
@@ -709,6 +837,20 @@ export default function VoicePage() {
   }
 
   async function handleStart() {
+    if (isAgent && !selectedCustomerId) {
+      setSessionError('Please select an assigned customer account before starting a voice session.')
+      updateStatus('error')
+      return
+    }
+
+    const attemptEpoch = ++sessionEpochRef.current
+    if (roomRef.current) {
+      try {
+        roomRef.current.disconnect()
+      } catch (_) {}
+      roomRef.current = null
+    }
+
     updateStatus('connecting')
     callStartTimeRef.current = Date.now()
     durationRef.current = 0
@@ -716,6 +858,10 @@ export default function VoicePage() {
     sessionVoiceProfileRef.current = lockedProfile
     setActiveVoiceName(lockedProfile.voiceName)
     setSavedSuccess(false)
+    setSessionError(null)
+    setRecordingError(null)
+    setPendingStopEgress(null)
+    setSessionToken(null)
     setDuration(0)
     setTranscript([])
     setCurrentStage('GREETING_AND_VERIFICATION')
@@ -724,17 +870,34 @@ export default function VoicePage() {
     extractedDataRef.current = {}
     setTurnCount(0)
     turnCountRef.current = 0
+    sessionIdRef.current = undefined
+    setSessionId(undefined)
+    egressIdRef.current = undefined
+    setEgressId(undefined)
     setOutcomeUpdateMsg(null)
     setOutcomeUpdateError(null)
     setOutcomeNotes('')
     updateOutcome('OTHER')
 
+    const isAttemptCancelled = () =>
+      !isMountedRef.current ||
+      sessionEpochRef.current !== attemptEpoch ||
+      endedEpochsRef.current.has(attemptEpoch)
+
     try {
       const tokenData = await voiceApi.getToken({
         customerId: selectedCustomerId || undefined,
       })
+      if (isAttemptCancelled()) {
+        return
+      }
       setSessionToken(tokenData)
       setRecordingError(null)
+      const activeCallSessionId = tokenData.callSessionId
+      if (activeCallSessionId) {
+        sessionIdRef.current = activeCallSessionId
+        setSessionId(activeCallSessionId)
+      }
 
       // Connect to LiveKit room if available (with graceful fallback to browser-native voice)
       if (!tokenData.isMock && tokenData.url && tokenData.token) {
@@ -763,8 +926,15 @@ export default function VoicePage() {
           })
 
           await room.connect(tokenData.url, tokenData.token)
+          if (isAttemptCancelled()) {
+            try {
+              room.disconnect()
+            } catch (_) {}
+            if (roomRef.current === room) roomRef.current = null
+            return
+          }
           console.log('Connected to LiveKit room:', tokenData.roomName)
-          
+
           try {
             await room.localParticipant.enableCameraAndMicrophone()
             console.log('Published local audio to room')
@@ -780,6 +950,10 @@ export default function VoicePage() {
             roomRef.current = null
           }
         }
+      }
+
+      if (isAttemptCancelled()) {
+        return
       }
 
       updateStatus('active')
@@ -811,6 +985,10 @@ export default function VoicePage() {
         }
       }
 
+      if (isAttemptCancelled()) {
+        return
+      }
+
       setTranscript([
         { speaker: 'system', text: `Voice session active (${tokenData.roomName})`, time: '0:00' },
         { speaker: 'agent', text: greeting, time: '0:01' },
@@ -818,13 +996,58 @@ export default function VoicePage() {
 
       // Start recording the room session if LiveKit is active
       if (roomRef.current) {
-        voiceApi.startRecording({ roomName: tokenData.roomName }).then((res) => {
-          setEgressId(res.egressId)
-          console.log(`Recording started: ${res.egressId}`)
-        }).catch(err => {
-          const msg = err.response?.data?.message || err.message
-          console.warn('LiveKit recording skipped:', msg)
-        })
+        if (!activeCallSessionId) {
+          setRecordingError('Could not start LiveKit recording: missing call session identifier.')
+        } else {
+          voiceApi
+            .startRecording({
+              roomName: tokenData.roomName,
+              callSessionId: activeCallSessionId,
+            })
+            .then((res) => {
+              const lateEgressId = res.egressId
+              const isStillActiveCurrentSession =
+                isMountedRef.current &&
+                sessionEpochRef.current === attemptEpoch &&
+                !endedEpochsRef.current.has(attemptEpoch) &&
+                statusRef.current === 'active'
+
+              if (!isStillActiveCurrentSession) {
+                // Call ended, reset, unmounted, or superseded by newer session before startRecording settled
+                void stopEgressIdempotently(lateEgressId, activeCallSessionId, attemptEpoch)
+                if (
+                  isMountedRef.current &&
+                  sessionEpochRef.current === attemptEpoch &&
+                  activeCallSessionId &&
+                  lateEgressId
+                ) {
+                  void callsApi
+                    .update(activeCallSessionId, { recordingEgressId: lateEgressId })
+                    .catch(() => {})
+                }
+                return
+              }
+
+              egressIdRef.current = lateEgressId
+              setEgressId(lateEgressId)
+              console.log(`Recording started: ${lateEgressId}`)
+            })
+            .catch((err) => {
+              if (!isMountedRef.current || sessionEpochRef.current !== attemptEpoch) {
+                return
+              }
+              egressIdRef.current = undefined
+              setEgressId(undefined)
+              const httpStatus = err?.response?.status
+              const msg = err?.response?.data?.message || err?.message || 'Failed to start recording'
+              if (httpStatus === 401 || httpStatus === 403) {
+                setRecordingError(`Recording authorization denied: ${msg}`)
+              } else {
+                setRecordingError(`LiveKit recording unavailable: ${msg}. Recordings require valid LiveKit Egress configuration.`)
+              }
+              console.warn('LiveKit recording skipped:', msg)
+            })
+        }
       }
 
       // Initialize microphone and balanced Web Audio graph BEFORE speaking so greeting is captured in recording
@@ -834,21 +1057,48 @@ export default function VoicePage() {
         console.warn('Microphone initialization fallback:', micErr)
         setMicActive(false)
       }
-      speakText(greeting, () => {
-        if (statusRef.current === 'active') {
-          startListeningSession()
-        }
-      })
-    } catch (err) {
+      if (!isAttemptCancelled()) {
+        speakText(greeting, () => {
+          if (statusRef.current === 'active' && sessionEpochRef.current === attemptEpoch) {
+            startListeningSession()
+          }
+        })
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current || sessionEpochRef.current !== attemptEpoch) {
+        return
+      }
+      const httpStatus = err?.response?.status
+      const msg = extractSafeErrorMessage(
+        err,
+        httpStatus === 403
+          ? 'You are not authorized to start a voice session for this customer.'
+          : 'Failed to start voice session.',
+      )
+      setSessionToken(null)
+      sessionIdRef.current = undefined
+      setSessionId(undefined)
+      egressIdRef.current = undefined
+      setEgressId(undefined)
+      setSessionError(httpStatus === 403 || httpStatus === 401 ? `Access denied: ${msg}` : msg)
       console.error('Failed to start voice session:', err)
       updateStatus('error')
     }
   }
 
   async function handleEnd() {
+    const activeEpoch = sessionEpochRef.current
+    endedEpochsRef.current.add(activeEpoch)
+
     if (endTimeoutRef.current) {
       clearTimeout(endTimeoutRef.current)
       endTimeoutRef.current = null
+    }
+    if (roomRef.current) {
+      try {
+        roomRef.current.disconnect()
+      } catch (_) {}
+      roomRef.current = null
     }
 
     const recorder = mediaRecorderRef.current
@@ -894,28 +1144,33 @@ export default function VoicePage() {
         context: extractedData,
         transcript,
       })
-      setStructuredSummary(structured)
+      if (isMountedRef.current && sessionEpochRef.current === activeEpoch) {
+        setStructuredSummary(structured)
+      }
     } catch (sumErr) {
       console.warn('Summary generation fallback:', sumErr)
     }
 
-    if (structured?.outcomeCategory) {
+    if (structured?.outcomeCategory && isMountedRef.current && sessionEpochRef.current === activeEpoch) {
       updateOutcome(structured.outcomeCategory as CallOutcome)
     }
     const resolvedOutcome = (structured?.outcomeCategory || finalOutcome) as CallOutcome
 
     const summaryText = structured?.shortSummary || `Chotu AI call with ${custName}. Final Stage: ${currentStage}. Total duration: ${formatSec(finalDuration)}.`
-    setCallSummary(summaryText)
+    if (isMountedRef.current && sessionEpochRef.current === activeEpoch) {
+      setCallSummary(summaryText)
+    }
 
-    // Stop recording if active
-    if (egressId) {
-      voiceApi.stopRecording({ egressId }).catch(err => {
-        console.warn('Failed to stop recording:', err)
-      })
+    const activeSessionId = sessionIdRef.current || sessionId
+    const activeEgressId = egressIdRef.current || egressId
+
+    // Stop recording idempotently if already active
+    if (activeEgressId) {
+      void stopEgressIdempotently(activeEgressId, activeSessionId, activeEpoch)
     }
 
     try {
-      const created = await callsApi.create({
+      const sessionPayload = {
         customerId: selectedCustomerId || undefined,
         duration: finalDuration,
         outcome: resolvedOutcome,
@@ -926,12 +1181,19 @@ export default function VoicePage() {
           callType,
         },
         livekitRoom: sessionToken?.roomName,
-        recordingEgressId: egressId,
+        recordingEgressId: activeEgressId,
         summary: summaryText,
         transcript: transcript.map((m) => `[${m.speaker.toUpperCase()}]: ${m.text}`).join('\n'),
-      })
+      }
+      const created = activeSessionId
+        ? await callsApi.update(activeSessionId, sessionPayload)
+        : await callsApi.create(sessionPayload)
+      if (!isMountedRef.current || sessionEpochRef.current !== activeEpoch) {
+        return
+      }
       if (created && (created as any).id) {
         const newSessionId = (created as any).id
+        sessionIdRef.current = newSessionId
         setSessionId(newSessionId)
         setPersistedOutcome(((created as any).outcome || resolvedOutcome) as CallOutcome)
 
@@ -957,7 +1219,14 @@ export default function VoicePage() {
         }
       }
       setSavedSuccess(true)
-    } catch (err) {
+    } catch (err: any) {
+      if (isMountedRef.current && sessionEpochRef.current === activeEpoch) {
+        const httpStatus = err?.response?.status
+        const msg = extractSafeErrorMessage(err, 'Failed to save call session')
+        if (httpStatus === 403 || httpStatus === 401) {
+          setSessionError(`Access denied: ${msg}`)
+        }
+      }
       console.error('Failed to save call session', err)
     }
   }
@@ -1010,6 +1279,25 @@ export default function VoicePage() {
   }
 
   function handleReset() {
+    const prevEpoch = sessionEpochRef.current
+    endedEpochsRef.current.add(prevEpoch)
+    sessionEpochRef.current += 1
+    if (roomRef.current) {
+      try {
+        roomRef.current.disconnect()
+      } catch (_) {}
+      roomRef.current = null
+    }
+    if (egressIdRef.current) {
+      void stopEgressIdempotently(egressIdRef.current, sessionIdRef.current, prevEpoch)
+    }
+    if (
+      pendingStopEgressRef.current &&
+      pendingStopEgressRef.current.egressId !== egressIdRef.current
+    ) {
+      const pending = pendingStopEgressRef.current
+      void stopEgressIdempotently(pending.egressId, pending.callSessionId, pending.epoch ?? prevEpoch)
+    }
     if (endTimeoutRef.current) {
       clearTimeout(endTimeoutRef.current)
       endTimeoutRef.current = null
@@ -1021,9 +1309,12 @@ export default function VoicePage() {
     setDuration(0)
     setTranscript([])
     setSavedSuccess(false)
+    setSessionError(null)
+    setSessionToken(null)
     setStructuredSummary(null)
     setRecordingStatus('idle')
     setRecordingError(null)
+    setPendingStopEgress(null)
     pendingAudioBlobRef.current = null
     setCurrentStage('GREETING_AND_VERIFICATION')
     currentStageRef.current = 'GREETING_AND_VERIFICATION'
@@ -1031,6 +1322,9 @@ export default function VoicePage() {
     extractedDataRef.current = {}
     setTurnCount(0)
     turnCountRef.current = 0
+    sessionIdRef.current = undefined
+    setSessionId(undefined)
+    egressIdRef.current = undefined
     setEgressId(undefined)
     setOutcomeUpdateMsg(null)
     setOutcomeUpdateError(null)
@@ -1211,6 +1505,11 @@ export default function VoicePage() {
                 ⚠️ {customersError}
               </p>
             )}
+            {isAgent && !customersError && customerList.length === 0 && (
+              <p role="status" className="text-[11px] text-amber-400 mt-1">
+                No assigned customers available. Contact a manager to assign customer accounts before calling.
+              </p>
+            )}
           </div>
 
           <div>
@@ -1350,7 +1649,8 @@ export default function VoicePage() {
         {status === 'idle' || status === 'error' ? (
           <button
             onClick={handleStart}
-            className="px-8 py-3 rounded-xl text-white font-semibold text-sm cursor-pointer transition-all duration-150"
+            disabled={isAgent && !selectedCustomerId}
+            className="px-8 py-3 rounded-xl text-white font-semibold text-sm cursor-pointer transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed"
             style={{ background: 'var(--primary)', border: 'none' }}
           >
             🎙️ Start Structured Voice Session
@@ -1597,17 +1897,28 @@ export default function VoicePage() {
             )}
 
             {recordingError && (
-              <div className="mt-2 text-xs text-rose-400 bg-rose-950/40 p-2 rounded border border-rose-800 flex items-center justify-between">
+              <div role="alert" className="mt-2 text-xs text-rose-400 bg-rose-950/40 p-2 rounded border border-rose-800 flex items-center justify-between gap-2">
                 <span>{recordingError}</span>
-                {pendingAudioBlobRef.current && (
-                  <button
-                    onClick={handleRetryUpload}
-                    disabled={isRetryingUpload}
-                    className="ml-2 px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-700 text-white"
-                  >
-                    Retry
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {pendingStopEgress && (
+                    <button
+                      onClick={handleRetryStopRecording}
+                      disabled={isRetryingStop}
+                      className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-700 text-white cursor-pointer disabled:opacity-50"
+                    >
+                      {isRetryingStop ? 'Retrying Stop...' : 'Retry Stop Recording'}
+                    </button>
+                  )}
+                  {pendingAudioBlobRef.current && (
+                    <button
+                      onClick={handleRetryUpload}
+                      disabled={isRetryingUpload}
+                      className="px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-700 text-white"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1881,9 +2192,24 @@ export default function VoicePage() {
           </div>
         )}
 
-        {recordingError && status === 'active' && (
-          <div className="mt-4 rounded-xl p-3 text-xs text-rose-400 bg-rose-950/40 border border-rose-800 text-left">
-            <div>⚠️ {recordingError}. Recordings require valid LiveKit Egress configuration.</div>
+        {sessionError && (
+          <div role="alert" className="mt-4 rounded-xl p-3 text-xs text-rose-400 bg-rose-950/40 border border-rose-800 text-left">
+            <div>⛔ {sessionError}</div>
+          </div>
+        )}
+
+        {recordingError && !(status === 'completed' && sessionId) && (
+          <div role="alert" className="mt-4 rounded-xl p-3 text-xs text-rose-400 bg-rose-950/40 border border-rose-800 text-left flex items-center justify-between gap-2">
+            <div>⚠️ {recordingError}</div>
+            {pendingStopEgress && (
+              <button
+                onClick={handleRetryStopRecording}
+                disabled={isRetryingStop}
+                className="px-2.5 py-1 rounded text-[11px] font-semibold bg-amber-700 text-white cursor-pointer disabled:opacity-50"
+              >
+                {isRetryingStop ? 'Retrying Stop...' : 'Retry Stop Recording'}
+              </button>
+            )}
           </div>
         )}
 

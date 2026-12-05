@@ -14,14 +14,17 @@ describe('Chotu Voice E2E Integration with Live Database & Recording Pipeline', 
   let prisma: PrismaClient;
   let voiceService: VoiceService;
   let callsService: CallsService;
+  let customerId: string;
+  let fixtureInvoiceId: string | null = null;
+  let fixtureCaseId: string | null = null;
+  let fixtureTaskId: string | null = null;
+  let createdFixtureCustomer = false;
 
   const testUser: AuthUser = {
     userId: 'cmv6st54c0004cxtobgt6gn5t',
     tenantId: 'cmv6st4xn0000cxtopjci9l0h',
     role: 'AGENT',
   };
-
-  const customerId = 'cmvj9e62q0018cxwg829pn6rv'; // ABC Tech
 
   beforeAll(async () => {
     prisma = new PrismaClient();
@@ -33,9 +36,74 @@ describe('Chotu Voice E2E Integration with Live Database & Recording Pipeline', 
 
     voiceService = new VoiceService(configService as any, prisma as any);
     callsService = new CallsService(prisma as any);
+
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const fixtureCustomer = await prisma.customer.create({
+      data: {
+        tenantId: testUser.tenantId,
+        name: 'ABC Tech',
+        email: `voice-e2e-${suffix}@example.test`,
+        phone: '+919900009999',
+        outstandingBalance: 25000,
+        status: 'ACTIVE',
+      },
+    });
+    customerId = fixtureCustomer.id;
+    createdFixtureCustomer = true;
+
+    const fixtureInvoice = await prisma.invoice.create({
+      data: {
+        tenantId: testUser.tenantId,
+        customerId,
+        number: `INV-E2E-${suffix}`,
+        amount: 25000,
+        outstanding: 25000,
+        status: 'OVERDUE',
+        issueDate: new Date('2026-11-01'),
+        dueDate: new Date('2026-11-15'),
+      },
+    });
+    fixtureInvoiceId = fixtureInvoice.id;
+
+    const fixtureCase = await prisma.collectionCase.create({
+      data: {
+        tenantId: testUser.tenantId,
+        customerId,
+        invoiceId: fixtureInvoiceId,
+        assignedTo: testUser.userId,
+        status: 'OPEN',
+        priority: 'HIGH',
+      },
+    });
+    fixtureCaseId = fixtureCase.id;
+
+    const activeTask = await prisma.followUpTask.create({
+      data: {
+        tenantId: testUser.tenantId,
+        customerId,
+        collectionCaseId: fixtureCaseId,
+        assignedTo: testUser.userId,
+        title: 'Voice E2E Active Assignment',
+        dueDate: new Date(Date.now() + 86_400_000),
+        done: false,
+      },
+    });
+    fixtureTaskId = activeTask.id;
   });
 
   afterAll(async () => {
+    if (fixtureTaskId) {
+      await prisma.followUpTask.delete({ where: { id: fixtureTaskId } }).catch(() => {});
+    }
+    if (fixtureCaseId) {
+      await prisma.collectionCase.delete({ where: { id: fixtureCaseId } }).catch(() => {});
+    }
+    if (fixtureInvoiceId) {
+      await prisma.invoice.delete({ where: { id: fixtureInvoiceId } }).catch(() => {});
+    }
+    if (createdFixtureCustomer && customerId) {
+      await prisma.customer.delete({ where: { id: customerId } }).catch(() => {});
+    }
     await prisma.$disconnect();
   });
 

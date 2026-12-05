@@ -16,6 +16,7 @@ import {
 import {
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -202,11 +203,32 @@ describe('DocumentDeliveryService - Customer-Requested Invoices & Payment Links'
         findMany: vi.fn().mockImplementation(({ where }) => {
           return deliveryRequests.filter((r) => {
             if (where.tenantId && r.tenantId !== where.tenantId) return false;
-            if (where.customerId && r.customerId !== where.customerId) return false;
+            if (where.customerId) {
+              if (typeof where.customerId === 'object' && Array.isArray(where.customerId.in)) {
+                if (!where.customerId.in.includes(r.customerId)) return false;
+              } else if (r.customerId !== where.customerId) {
+                return false;
+              }
+            }
+            if (where.callSessionId && r.callSessionId !== where.callSessionId) return false;
             return true;
           });
         }),
-        count: vi.fn().mockImplementation(() => deliveryRequests.length),
+        count: vi.fn().mockImplementation(({ where } = {}) => {
+          if (!where) return deliveryRequests.length;
+          return deliveryRequests.filter((r) => {
+            if (where.tenantId && r.tenantId !== where.tenantId) return false;
+            if (where.customerId) {
+              if (typeof where.customerId === 'object' && Array.isArray(where.customerId.in)) {
+                if (!where.customerId.in.includes(r.customerId)) return false;
+              } else if (r.customerId !== where.customerId) {
+                return false;
+              }
+            }
+            if (where.callSessionId && r.callSessionId !== where.callSessionId) return false;
+            return true;
+          }).length;
+        }),
         create: vi.fn().mockImplementation(({ data }) => {
           const req = {
             id: `req_${deliveryRequests.length + 1}`,
@@ -253,6 +275,45 @@ describe('DocumentDeliveryService - Customer-Requested Invoices & Payment Links'
       followUpTask: {
         findMany: vi.fn().mockReturnValue([]),
       },
+      callSession: {
+        findFirst: vi.fn().mockImplementation(({ where }) => {
+          return (mockPrisma as any)._callSessions.find((cs: any) => cs.id === where?.id) || null;
+        }),
+      },
+      _callSessions: [
+        {
+          id: 'sess_cust_100',
+          tenantId: 'tenant_abc',
+          customerId: 'cust_100',
+          userId: 'agent_1',
+          stage: 'CONFIRM_BALANCE',
+          outcome: null,
+        },
+        {
+          id: 'sess_other_cust',
+          tenantId: 'tenant_abc',
+          customerId: 'cust_unassigned',
+          userId: 'admin_1',
+          stage: 'GREETING_AND_VERIFICATION',
+          outcome: null,
+        },
+        {
+          id: 'sess_customerless_abc',
+          tenantId: 'tenant_abc',
+          customerId: null,
+          userId: 'admin_1',
+          stage: 'GREETING_AND_VERIFICATION',
+          outcome: null,
+        },
+        {
+          id: 'sess_other_tenant',
+          tenantId: 'tenant_xyz',
+          customerId: 'cust_other_tenant',
+          userId: 'other_agent',
+          stage: 'DISPUTE_LOGGED',
+          outcome: 'DISPUTE',
+        },
+      ],
     };
 
     mockPaymentsService = {
@@ -878,6 +939,265 @@ describe('DocumentDeliveryService - Customer-Requested Invoices & Payment Links'
         }),
       ).rejects.toThrow(NotFoundException);
 
+      expect(mockIntegrations.whatsapp.send).not.toHaveBeenCalled();
+      expect(mockIntegrations.email.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('C-1 Follow-up: CallSession Ownership, Idempotency Scoping & AGENT Assignment', () => {
+    const tenantXyzAdmin: AuthUser = {
+      userId: 'admin_xyz',
+      tenantId: 'tenant_xyz',
+      role: 'ADMIN',
+    };
+
+    it('rejects cross-tenant callSessionId in requestDelivery with no DB writes or external dispatches', async () => {
+      await expect(
+        service.requestDelivery(adminUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          callSessionId: 'sess_other_tenant',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(mockPrisma.documentDeliveryRequest.create).not.toHaveBeenCalled();
+      expect(mockPrisma.deliveryAttempt.create).not.toHaveBeenCalled();
+      expect(mockPaymentsService.createPaymentLink).not.toHaveBeenCalled();
+      expect(mockIntegrations.whatsapp.send).not.toHaveBeenCalled();
+      expect(mockIntegrations.email.send).not.toHaveBeenCalled();
+    });
+
+    it('rejects mismatched same-tenant callSessionId, whitespace callSessionId, and customerless session for AGENT', async () => {
+      await expect(
+        service.requestDelivery(adminUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          callSessionId: 'sess_other_cust',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.requestDelivery(adminUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          callSessionId: '   ',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.requestDelivery(agentUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          callSessionId: 'sess_customerless_abc',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.requestDelivery(agentUser, {
+          customerId: 'cust_unassigned',
+          callSessionId: 'sess_other_cust',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(mockPrisma.documentDeliveryRequest.create).not.toHaveBeenCalled();
+      expect(mockIntegrations.whatsapp.send).not.toHaveBeenCalled();
+      expect(mockIntegrations.email.send).not.toHaveBeenCalled();
+    });
+
+    it('allows assigned AGENT when callSessionId matches tenant and assigned customer', async () => {
+      const res = await service.requestDelivery(agentUser, {
+        customerId: 'cust_100',
+        invoiceId: 'inv_100',
+        callSessionId: 'sess_cust_100',
+      });
+      expect(res.isDuplicate).toBe(false);
+      expect(res.request.callSessionId).toBe('sess_cust_100');
+    });
+
+    it('scopes idempotencyKey lookups by tenant so collisions never return another tenant request', async () => {
+      invoices.push({
+        id: 'inv_xyz_01',
+        number: 'INV-XYZ-01',
+        customerId: 'cust_other_tenant',
+        tenantId: 'tenant_xyz',
+        amount: 50000,
+        outstanding: 50000,
+        currency: 'INR',
+        status: 'OVERDUE',
+        dueDate: new Date('2026-11-01'),
+        customer: customers.find((c) => c.id === 'cust_other_tenant'),
+      });
+      customers.find((c) => c.id === 'cust_other_tenant').emailConsent = ConsentState.OPTED_IN;
+      customers.find((c) => c.id === 'cust_other_tenant').whatsappConsent = ConsentState.OPTED_IN;
+
+      const sharedKey = 'shared_client_key_42';
+      const tenantARes = await service.requestDelivery(adminUser, {
+        customerId: 'cust_100',
+        invoiceId: 'inv_100',
+        idempotencyKey: sharedKey,
+      });
+      expect(tenantARes.isDuplicate).toBe(false);
+
+      const tenantBRes = await service.requestDelivery(tenantXyzAdmin, {
+        customerId: 'cust_other_tenant',
+        invoiceId: 'inv_xyz_01',
+        idempotencyKey: sharedKey,
+      });
+      expect(tenantBRes.isDuplicate).toBe(false);
+      expect(tenantBRes.request.tenantId).toBe('tenant_xyz');
+      expect(tenantBRes.request.id).not.toBe(tenantARes.request.id);
+    });
+
+    it('verifies linked callSession tenant ownership in findOne and callSessionId filter in findAll', async () => {
+      deliveryRequests.push({
+        id: 'req_cross_linked',
+        tenantId: 'tenant_abc',
+        customerId: 'cust_100',
+        invoiceId: 'inv_100',
+        callSessionId: 'sess_other_tenant',
+        callSession: {
+          id: 'sess_other_tenant',
+          tenantId: 'tenant_xyz',
+          stage: 'DISPUTE_LOGGED',
+          outcome: 'DISPUTE',
+        },
+        attempts: [],
+      });
+      // Inject custom findFirst to return linked foreign callSession
+      const origFindFirst = mockPrisma.documentDeliveryRequest.findFirst;
+      mockPrisma.documentDeliveryRequest.findFirst = vi.fn().mockImplementation(async (args: any) => {
+        if (args?.where?.id === 'req_cross_linked' && args?.where?.tenantId === 'tenant_abc') {
+          return deliveryRequests.find((r) => r.id === 'req_cross_linked');
+        }
+        return origFindFirst(args);
+      });
+
+      await expect(service.findOne('req_cross_linked', adminUser)).rejects.toThrow(ForbiddenException);
+      await expect(
+        service.findAll(adminUser, { callSessionId: 'sess_other_tenant' }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('rejects AGENT findAll for unassigned query.customerId without returning metadata and allows assigned query.customerId', async () => {
+      deliveryRequests.push(
+        {
+          id: 'req_assigned_1',
+          tenantId: 'tenant_abc',
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          status: DocumentDeliveryStatus.COMPLETED,
+          requestedAt: new Date(),
+          metadata: {
+            signedPdfUrl: 'https://api.example/signed-cust-100',
+            paymentLinkUrl: 'https://rzp.io/cust-100',
+          },
+          attempts: [],
+        },
+        {
+          id: 'req_unassigned_1',
+          tenantId: 'tenant_abc',
+          customerId: 'cust_unassigned',
+          invoiceId: 'inv_unassigned_1',
+          status: DocumentDeliveryStatus.COMPLETED,
+          requestedAt: new Date(),
+          metadata: {
+            signedPdfUrl: 'https://api.example/secret-unassigned',
+            paymentLinkUrl: 'https://rzp.io/secret-unassigned',
+          },
+          attempts: [],
+        },
+      );
+
+      await expect(
+        service.findAll(agentUser, { customerId: 'cust_unassigned' }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.documentDeliveryRequest.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.documentDeliveryRequest.count).not.toHaveBeenCalled();
+
+      await expect(
+        service.findAll(agentUser, { customerId: '   ' }),
+      ).rejects.toThrow(BadRequestException);
+
+      const assignedFiltered = await service.findAll(agentUser, { customerId: 'cust_100' });
+      expect(assignedFiltered.data.map((r: any) => r.id)).toEqual(['req_assigned_1']);
+
+      const assignedUnfiltered = await service.findAll(agentUser, {});
+      expect(assignedUnfiltered.data.map((r: any) => r.id)).toEqual(['req_assigned_1']);
+      expect(JSON.stringify(assignedUnfiltered)).not.toContain('secret-unassigned');
+    });
+
+    it('blocks same-tenant cross-customer idempotencyKey collisions and revoked AGENT retries with no side effects', async () => {
+      invoices.push({
+        id: 'inv_unassigned_01',
+        number: 'INV-UNASS-01',
+        customerId: 'cust_unassigned',
+        tenantId: 'tenant_abc',
+        amount: 10000,
+        outstanding: 10000,
+        currency: 'INR',
+        status: 'OVERDUE',
+        dueDate: new Date('2026-11-01'),
+        customer: customers.find((c) => c.id === 'cust_unassigned'),
+      });
+
+      const sharedKey = 'shared_same_tenant_key_99';
+      const first = await service.requestDelivery(adminUser, {
+        customerId: 'cust_unassigned',
+        invoiceId: 'inv_unassigned_01',
+        idempotencyKey: sharedKey,
+      });
+      expect(first.isDuplicate).toBe(false);
+      expect((first.request.metadata as any).signedPdfUrl).toBeDefined();
+
+      mockPrisma.documentDeliveryRequest.create.mockClear();
+      mockPrisma.deliveryAttempt.create.mockClear();
+      mockPaymentsService.createPaymentLink.mockClear();
+      mockIntegrations.whatsapp.send.mockClear();
+      mockIntegrations.email.send.mockClear();
+
+      // 1. Assigned AGENT on cust_100 cannot replay cust_unassigned's key
+      await expect(
+        service.requestDelivery(agentUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          idempotencyKey: sharedKey,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 2. ADMIN (or dual-assigned user) reusing cust_unassigned's key for cust_100 hits ConflictException (no metadata leak)
+      await expect(
+        service.requestDelivery(adminUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          idempotencyKey: sharedKey,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      // 3. Even a legacy unprefixed idempotencyKey owned by cust_unassigned rejects without leaking metadata
+      deliveryRequests.push({
+        id: 'req_legacy_unassigned',
+        tenantId: 'tenant_abc',
+        customerId: 'cust_unassigned',
+        invoiceId: 'inv_unassigned_01',
+        idempotencyKey: 'legacy_unassigned_key',
+        metadata: {
+          signedPdfUrl: 'https://api.example/legacy-secret',
+          paymentLinkUrl: 'https://rzp.io/legacy-secret',
+        },
+        attempts: [],
+      });
+
+      await expect(
+        service.requestDelivery(agentUser, {
+          customerId: 'cust_100',
+          invoiceId: 'inv_100',
+          idempotencyKey: 'legacy_unassigned_key',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(mockPrisma.documentDeliveryRequest.create).not.toHaveBeenCalled();
+      expect(mockPrisma.deliveryAttempt.create).not.toHaveBeenCalled();
+      expect(mockPaymentsService.createPaymentLink).not.toHaveBeenCalled();
       expect(mockIntegrations.whatsapp.send).not.toHaveBeenCalled();
       expect(mockIntegrations.email.send).not.toHaveBeenCalled();
     });

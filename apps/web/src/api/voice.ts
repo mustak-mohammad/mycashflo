@@ -31,8 +31,13 @@ export interface InitialGreetingResponse {
 }
 
 export const voiceApi = {
-  getToken: (data?: { customerId?: string; collectionCaseId?: string }) =>
-    client.post<VoiceSessionToken>('/voice/token', data ?? {}).then((r) => r.data),
+  getToken: (data?: {
+    customerId?: string
+    collectionCaseId?: string
+    callSessionId?: string
+    roomName?: string
+    role?: 'AGENT' | 'CUSTOMER' | 'OBSERVER'
+  }) => client.post<VoiceSessionToken>('/voice/token', data ?? {}).then((r) => r.data),
 
   getInitialGreeting: (data: InitialGreetingParams) =>
     client.post<InitialGreetingResponse>('/voice/initial-greeting', data).then((r) => r.data),
@@ -43,11 +48,21 @@ export const voiceApi = {
   processTurn: (data: ConversationTurnRequest) =>
     client.post<ConversationTurnResponse>('/voice/conversation/turn', data).then((r) => r.data),
 
-  startRecording: (data: { roomName: string; callSessionId?: string }) =>
-    client.post<{ egressId: string; status: string }>('/voice/recording/start', data).then((r) => r.data),
+  startRecording: (data: { roomName: string; callSessionId: string }) =>
+    client
+      .post<{ egressId: string; callSessionId: string; roomName: string; status: string }>(
+        '/voice/recording/start',
+        data,
+      )
+      .then((r) => r.data),
 
   stopRecording: (data: { egressId: string; callSessionId?: string }) =>
-    client.post<{ egressId: string; status: string }>('/voice/recording/stop', data).then((r) => r.data),
+    client
+      .post<{ egressId: string; callSessionId?: string; status: string }>(
+        '/voice/recording/stop',
+        data,
+      )
+      .then((r) => r.data),
 
   synthesize: (text: string) =>
     client

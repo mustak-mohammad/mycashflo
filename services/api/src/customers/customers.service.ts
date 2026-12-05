@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/commo
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import type { CustomerQueryDto } from '../common/dto/query.dto.js';
+import { getAgentAssignedCustomerIds } from '../common/agent-assignment.util.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { IsString, IsEmail, IsOptional, IsEnum } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -91,28 +92,7 @@ export class CustomersService {
   }
 
   private async getAgentCustomerIds(tenantId: string, userId: string): Promise<string[]> {
-    try {
-      const [assignedCases, assignedTasks] = await Promise.all([
-        this.prisma.collectionCase?.findMany
-          ? this.prisma.collectionCase.findMany({
-              where: { tenantId, assignedTo: userId },
-              select: { customerId: true },
-            })
-          : [],
-        this.prisma.followUpTask?.findMany
-          ? this.prisma.followUpTask.findMany({
-              where: { tenantId, assignedTo: userId, customerId: { not: null } },
-              select: { customerId: true },
-            })
-          : [],
-      ]);
-      const allowed = new Set<string>();
-      (assignedCases || []).forEach((c: any) => c.customerId && allowed.add(c.customerId));
-      (assignedTasks || []).forEach((t: any) => t.customerId && allowed.add(t.customerId));
-      return Array.from(allowed);
-    } catch {
-      return [];
-    }
+    return getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
   }
 
   async findAll(user: AuthUser, query: CustomerQueryDto) {

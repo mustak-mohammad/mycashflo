@@ -116,6 +116,17 @@ describe('Chotu AI 5-Layer Conversational Restructuring - 16 Core Realistic Scen
           );
         }),
       },
+      collectionCase: {
+        findMany: vi.fn().mockImplementation(async ({ where }) => {
+          if (where?.tenantId === 'tenant_democorp' && where?.assignedTo === 'user_agent_1') {
+            return [{ id: 'case_abc_01', customerId: 'cust_abc', tenantId: 'tenant_democorp', assignedTo: 'user_agent_1' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
       callSession: {
         findFirst: vi.fn().mockImplementation(async ({ where }) => {
           return (
@@ -453,8 +464,9 @@ describe('Chotu AI 5-Layer Conversational Restructuring - 16 Core Realistic Scen
 
   // ── Scenario 16: Tenant isolation and authorization tests still pass
   it('Scenario 16: Enforces strict tenant isolation: rejects customer from different tenant', async () => {
-    const turn = await voiceService.processTurn(mockUser, {
-      customerId: 'cust_other_tenant', // Not in mockUser.tenantId
+    const adminUser: AuthUser = { ...mockUser, role: 'ADMIN' };
+    const turn = await voiceService.processTurn(adminUser, {
+      customerId: 'cust_other_tenant', // Not in adminUser.tenantId
       userSpeech: 'Hello, speaking',
       currentStage: 'GREETING_AND_VERIFICATION',
     });

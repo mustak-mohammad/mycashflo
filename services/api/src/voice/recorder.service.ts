@@ -1,4 +1,4 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   EgressClient,
@@ -75,19 +75,27 @@ export class RecorderService {
 
   /** Begin an audio-only room composite recording. Returns the egress job id. */
   async startRoomRecording(roomName: string): Promise<string> {
-    const info = await this.client().startRoomCompositeEgress(roomName, this.buildOutput(), {
+    const normalizedRoom = roomName?.trim();
+    if (!normalizedRoom) {
+      throw new BadRequestException('Room name is required to start recording');
+    }
+    const info = await this.client().startRoomCompositeEgress(normalizedRoom, this.buildOutput(), {
       audioOnly: true,
     });
-    this.logger.log(`Started egress ${info.egressId} for room ${roomName}`);
+    this.logger.log(`Started egress ${info.egressId} for room ${normalizedRoom}`);
     return info.egressId;
   }
 
   /** Stop an in-flight recording. Failures are logged, never thrown. */
   async stopRecording(egressId: string): Promise<void> {
+    const normalizedEgressId = egressId?.trim();
+    if (!normalizedEgressId) {
+      throw new BadRequestException('Egress ID is required to stop recording');
+    }
     try {
-      await this.client().stopEgress(egressId);
+      await this.client().stopEgress(normalizedEgressId);
     } catch (err) {
-      this.logger.warn(`Failed to stop egress ${egressId}: ${(err as Error).message}`);
+      this.logger.warn(`Failed to stop egress ${normalizedEgressId}: ${(err as Error).message}`);
     }
   }
 

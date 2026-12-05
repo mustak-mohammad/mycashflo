@@ -53,6 +53,20 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
         recordingEgressId: null,
         metadata: {},
       },
+      {
+        id: 'session_lk_99',
+        livekitRoom: 'mcf-test-room-99',
+        customerId: 'cust_101',
+        userId: 'usr_agent_01',
+        tenantId: 'tenant_livekit_01',
+        startedAt: new Date(),
+        endedAt: null,
+        duration: null,
+        recordingStatus: null,
+        recordingUrl: null,
+        recordingEgressId: null,
+        metadata: {},
+      },
     ];
 
     mockConfig = {
@@ -75,10 +89,19 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
               if (match) return match;
             }
           }
-          if (where.id) return testCallSessions.find((s) => s.id === where.id) || null;
-          return null;
+          return (
+            testCallSessions.find(
+              (s) =>
+                (where.id === undefined || s.id === where.id) &&
+                (where.tenantId === undefined || s.tenantId === where.tenantId) &&
+                (where.livekitRoom === undefined || s.livekitRoom === where.livekitRoom) &&
+                (where.recordingEgressId === undefined ||
+                  s.recordingEgressId === where.recordingEgressId),
+            ) || null
+          );
         }),
         findMany: vi.fn().mockImplementation(async ({ where }) => {
+          if (!where) return testCallSessions;
           if (where.OR) {
             const matches: any[] = [];
             for (const cond of where.OR) {
@@ -91,13 +114,14 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
             }
             return matches;
           }
-          if (where.livekitRoom) {
-            return testCallSessions.filter((s) => s.livekitRoom === where.livekitRoom);
-          }
-          if (where.id) {
-            return testCallSessions.filter((s) => s.id === where.id);
-          }
-          return testCallSessions;
+          return testCallSessions.filter(
+            (s) =>
+              (where.id === undefined || s.id === where.id) &&
+              (where.tenantId === undefined || s.tenantId === where.tenantId) &&
+              (where.livekitRoom === undefined || s.livekitRoom === where.livekitRoom) &&
+              (where.recordingEgressId === undefined ||
+                s.recordingEgressId === where.recordingEgressId),
+          );
         }),
         update: vi.fn().mockImplementation(async ({ where, data }) => {
           const s = testCallSessions.find((item) => item.id === where.id);
@@ -106,6 +130,19 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
             return { ...s };
           }
           return null;
+        }),
+        updateMany: vi.fn().mockImplementation(async ({ where, data }) => {
+          let count = 0;
+          for (const s of testCallSessions) {
+            if (
+              (where.id === undefined || s.id === where.id) &&
+              (where.tenantId === undefined || s.tenantId === where.tenantId)
+            ) {
+              Object.assign(s, data);
+              count++;
+            }
+          }
+          return { count };
         }),
         create: vi.fn().mockImplementation(async ({ data }) => {
           const newSession = {
@@ -116,6 +153,18 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
           testCallSessions.push(newSession);
           return newSession;
         }),
+      },
+      collectionCase: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        findMany: vi.fn().mockImplementation(async ({ where }) => {
+          if (where?.tenantId === 'tenant_livekit_01' && where?.assignedTo === 'usr_agent_01') {
+            return [{ id: 'case_lk_01', customerId: 'cust_101', assignedTo: 'usr_agent_01', tenantId: 'tenant_livekit_01' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
       },
       customer: {
         findFirst: vi.fn().mockResolvedValue({
@@ -224,10 +273,16 @@ describe('LiveKit Telephony & Cloud Architecture Specifications', () => {
     });
 
     it('should clamp token TTL between 60s minimum and 3600s maximum', async () => {
-      const lowTtl = await voiceService.generateToken(testUser, { ttlSeconds: 10 });
+      const lowTtl = await voiceService.generateToken(testUser, {
+        customerId: 'cust_101',
+        ttlSeconds: 10,
+      });
       expect(lowTtl.expiresIn).toBe(60);
 
-      const highTtl = await voiceService.generateToken(testUser, { ttlSeconds: 7200 });
+      const highTtl = await voiceService.generateToken(testUser, {
+        customerId: 'cust_101',
+        ttlSeconds: 7200,
+      });
       expect(highTtl.expiresIn).toBe(3600);
     });
 

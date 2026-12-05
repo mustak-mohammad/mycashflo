@@ -79,6 +79,18 @@ describe('Phase D — Document Delivery Frontend Integration & Verification (14 
           return Promise.resolve(null)
         }),
       },
+      callSession: {
+        findFirst: vi.fn().mockImplementation(({ where }) => {
+          if (where?.id === callSessionId) {
+            return Promise.resolve({
+              id: callSessionId,
+              tenantId: tenantA,
+              customerId,
+            })
+          }
+          return Promise.resolve(null)
+        }),
+      },
       documentDeliveryRequest: {
         findFirst: vi.fn().mockImplementation(({ where }) => {
           return Promise.resolve(

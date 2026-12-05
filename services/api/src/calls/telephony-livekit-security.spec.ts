@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   BadRequestException,
+  ForbiddenException,
+  NotFoundException,
   UnauthorizedException,
   ServiceUnavailableException,
   InternalServerErrorException,
@@ -63,6 +65,13 @@ describe('Phase 1.1: Telephony Webhook & LiveKit Token Security Hardening', () =
     delete process.env.ALLOW_DEV_LIVEKIT_SIMULATION;
 
     replayRows = [];
+    const customers = [
+      {
+        id: 'cust_sec_01',
+        tenantId: 'tenant_sec_01',
+        name: 'Ravi Verma Customer',
+      },
+    ];
     callSessions = [
       {
         id: 'call_sess_sec_01',
@@ -77,21 +86,85 @@ describe('Phase 1.1: Telephony Webhook & LiveKit Token Security Hardening', () =
           callSid: 'CA_sec_test_001',
         },
       },
+      {
+        id: 'call_sess_prod_01',
+        tenantId: 'tenant_sec_01',
+        userId: 'user_agent_sec_01',
+        customerId: 'cust_sec_01',
+        livekitRoom: 'mcf-prod-room-01',
+      },
+      {
+        id: 'call_sess_dev_01',
+        tenantId: 'tenant_sec_01',
+        userId: 'user_agent_sec_01',
+        customerId: 'cust_sec_01',
+        livekitRoom: 'mcf-dev-room-01',
+      },
+      {
+        id: 'call_sess_fail_01',
+        tenantId: 'tenant_sec_01',
+        userId: 'user_agent_sec_01',
+        customerId: 'cust_sec_01',
+        livekitRoom: 'mcf-real-room-fail',
+      },
+      {
+        id: 'call_sess_ok_01',
+        tenantId: 'tenant_sec_01',
+        userId: 'user_agent_sec_01',
+        customerId: 'cust_sec_01',
+        livekitRoom: 'mcf-real-room-ok',
+      },
     ];
 
+    const matchesCallWhere = (s: any, where: any): boolean => {
+      if (!where) return true;
+      if (where.OR) {
+        return where.OR.some((cond: any) => matchesCallWhere(s, cond));
+      }
+      if (where.id !== undefined && s.id !== where.id) return false;
+      if (where.tenantId !== undefined && s.tenantId !== where.tenantId) return false;
+      if (where.livekitRoom !== undefined && s.livekitRoom !== where.livekitRoom) return false;
+      if (where.recordingEgressId !== undefined && s.recordingEgressId !== where.recordingEgressId) {
+        return false;
+      }
+      return true;
+    };
+
     mockPrisma = {
-      callSession: {
+      customer: {
+        findFirst: vi.fn().mockImplementation(async ({ where }) => {
+          return (
+            customers.find(
+              (c) =>
+                (!where?.id || c.id === where.id) &&
+                (!where?.tenantId || c.tenantId === where.tenantId),
+            ) || null
+          );
+        }),
+      },
+      collectionCase: {
+        findFirst: vi.fn().mockResolvedValue(null),
         findMany: vi.fn().mockImplementation(async ({ where }) => {
-          if (where?.OR) {
-            return callSessions.filter((s) =>
-              where.OR.some(
-                (cond: any) =>
-                  (cond.livekitRoom && s.livekitRoom === cond.livekitRoom) ||
-                  (cond.id && s.id === cond.id),
-              ),
-            );
+          if (where?.tenantId === 'tenant_sec_01' && where?.assignedTo === 'user_agent_sec_01') {
+            return [{ id: 'case_sec_01', customerId: 'cust_sec_01', assignedTo: 'user_agent_sec_01', tenantId: 'tenant_sec_01' }];
           }
           return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      callSession: {
+        findFirst: vi.fn().mockImplementation(async ({ where }) => {
+          return callSessions.find((s) => matchesCallWhere(s, where)) || null;
+        }),
+        findMany: vi.fn().mockImplementation(async ({ where }) => {
+          return callSessions.filter((s) => matchesCallWhere(s, where));
+        }),
+        create: vi.fn().mockImplementation(async ({ data }) => {
+          const rec = { id: `call_sess_${callSessions.length + 1}`, startedAt: new Date(), ...data };
+          callSessions.push(rec);
+          return rec;
         }),
         update: vi.fn().mockImplementation(async ({ where, data }) => {
           const idx = callSessions.findIndex((s) => s.id === where.id);
@@ -100,6 +173,16 @@ describe('Phase 1.1: Telephony Webhook & LiveKit Token Security Hardening', () =
             return callSessions[idx];
           }
           return null;
+        }),
+        updateMany: vi.fn().mockImplementation(async ({ where, data }) => {
+          let count = 0;
+          for (const s of callSessions) {
+            if (matchesCallWhere(s, where)) {
+              Object.assign(s, data);
+              count++;
+            }
+          }
+          return { count };
         }),
       },
       webhookReplay: {

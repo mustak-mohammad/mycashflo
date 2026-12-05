@@ -57,7 +57,11 @@ describe('CallsService - Recording Management and Playback Tests', () => {
             list = list.filter((c) => c.outcome === where.outcome);
           }
           if (where.customerId) {
-            list = list.filter((c) => c.customerId === where.customerId);
+            if (typeof where.customerId === 'object' && Array.isArray(where.customerId.in)) {
+              list = list.filter((c) => c.customerId && where.customerId.in.includes(c.customerId));
+            } else {
+              list = list.filter((c) => c.customerId === where.customerId);
+            }
           }
           if (skip !== undefined && take !== undefined) {
             return list.slice(skip, skip + take);
@@ -70,6 +74,13 @@ describe('CallsService - Recording Management and Playback Tests', () => {
           );
           if (where.outcome) {
             list = list.filter((c) => c.outcome === where.outcome);
+          }
+          if (where.customerId) {
+            if (typeof where.customerId === 'object' && Array.isArray(where.customerId.in)) {
+              list = list.filter((c) => c.customerId && where.customerId.in.includes(c.customerId));
+            } else {
+              list = list.filter((c) => c.customerId === where.customerId);
+            }
           }
           return list.length;
         }),
@@ -100,13 +111,32 @@ describe('CallsService - Recording Management and Playback Tests', () => {
       collectionCase: {
         findFirst: vi.fn().mockImplementation(async ({ where }) => {
           if (where.tenantId === 'tenant_rec_test' && where.id === 'case_001') {
-            return { id: 'case_001', customerId: 'cust_001', tenantId: 'tenant_rec_test' };
+            return {
+              id: 'case_001',
+              customerId: 'cust_001',
+              tenantId: 'tenant_rec_test',
+              assignedTo: 'user_001',
+            };
           }
           if (where.tenantId === 'tenant_rec_test' && where.id === 'case_cust_other') {
-            return { id: 'case_cust_other', customerId: 'cust_other_user', tenantId: 'tenant_rec_test' };
+            return {
+              id: 'case_cust_other',
+              customerId: 'cust_other_user',
+              tenantId: 'tenant_rec_test',
+              assignedTo: 'user_001',
+            };
           }
           return null;
         }),
+        findMany: vi.fn().mockImplementation(async ({ where }) => {
+          if (where?.tenantId === 'tenant_rec_test' && where?.assignedTo === 'user_001') {
+            return [{ id: 'case_001', customerId: 'cust_001', tenantId: 'tenant_rec_test', assignedTo: 'user_001' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
       },
       tenant: {
         findUnique: vi.fn().mockResolvedValue({ id: 'tenant_rec_test', name: 'Test Tenant Ltd' }),
@@ -252,6 +282,7 @@ describe('CallsService - Recording Management and Playback Tests', () => {
     callSessions.push({
       id: 'call_egress_test',
       tenantId: 'tenant_rec_test',
+      customerId: 'cust_001',
       recordingEgressId: 'egress_job_123',
       recordingStatus: 'PROCESSING',
       recordingUrl: null,

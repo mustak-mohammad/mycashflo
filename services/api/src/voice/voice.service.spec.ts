@@ -139,6 +139,17 @@ describe('VoiceService & CallsService - Cease-Contact & Safety Protection Tests'
       paymentPromise: {
         create: vi.fn().mockResolvedValue({ id: 'ptp_001' }),
       },
+      collectionCase: {
+        findMany: vi.fn().mockImplementation(async ({ where }) => {
+          if (where?.tenantId === 'tenant_001' && where?.assignedTo === 'user_001') {
+            return [{ id: 'case_001', customerId: 'cust_001', tenantId: 'tenant_001', assignedTo: 'user_001' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
     };
 
     voiceService = new VoiceService(mockConfig, mockPrisma, mockRecorder);
@@ -195,8 +206,9 @@ describe('VoiceService & CallsService - Cease-Contact & Safety Protection Tests'
     });
 
     it('does not falsely claim persistence succeeded if customer is not found or DB fails', async () => {
-      // Pass an unknown customerId
-      const turn = await voiceService.processTurn(mockUser, {
+      // Pass an unknown customerId as ADMIN (or assigned customer DB lookup failure)
+      const adminUser: AuthUser = { ...mockUser, role: 'ADMIN' };
+      const turn = await voiceService.processTurn(adminUser, {
         customerId: 'cust_unknown',
         userSpeech: 'Stop calling me',
         currentStage: 'GREETING_AND_VERIFICATION',

@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -22,6 +23,7 @@ import { IntegrationsService } from '../integrations/integrations.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { buildInvoicePdf } from '../invoices/invoice-pdf.util.js';
 import { evaluateCustomerConsent } from '../common/consent-policy.js';
+import { getAgentAssignedCustomerIds, isCustomerAssignedToAgent } from '../common/agent-assignment.util.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import {
   DocumentRequestType,
@@ -143,30 +145,83 @@ export class DocumentDeliveryService {
     }
   }
 
+  private async assertValidIdempotencyMatch(
+    existing: any,
+    user: AuthUser,
+    requestedCustomerId: string,
+  ): Promise<boolean> {
+    if (!existing || existing.tenantId !== user.tenantId) {
+      return false;
+    }
+    if (user.role === 'AGENT') {
+      const assigned = await isCustomerAssignedToAgent(
+        this.prisma,
+        user.tenantId,
+        user.userId,
+        existing.customerId,
+      );
+      if (!assigned) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to this customer account',
+        );
+      }
+    }
+    if (existing.customerId !== requestedCustomerId) {
+      throw new ConflictException(
+        'Idempotency key has already been used for another customer request',
+      );
+    }
+    return true;
+  }
+
   // ── RBAC Scoping Helper ────────────────────────────────────────────────────
   private async getAgentCustomerIds(tenantId: string, userId: string): Promise<string[]> {
-    try {
-      const [assignedCases, assignedTasks] = await Promise.all([
-        this.prisma.collectionCase?.findMany
-          ? this.prisma.collectionCase.findMany({
-              where: { tenantId, assignedTo: userId },
-              select: { customerId: true },
-            })
-          : [],
-        this.prisma.followUpTask?.findMany
-          ? this.prisma.followUpTask.findMany({
-              where: { tenantId, assignedTo: userId, customerId: { not: null } },
-              select: { customerId: true },
-            })
-          : [],
-      ]);
-      const allowed = new Set<string>();
-      (assignedCases || []).forEach((c: any) => c.customerId && allowed.add(c.customerId));
-      (assignedTasks || []).forEach((t: any) => t.customerId && allowed.add(t.customerId));
-      return Array.from(allowed);
-    } catch {
-      return [];
+    return getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
+  }
+
+  private async verifyCallSessionOwnership(
+    user: AuthUser,
+    callSessionId: string,
+    customerId?: string,
+  ): Promise<any> {
+    const cleanSessionId = callSessionId?.trim();
+    if (!cleanSessionId) {
+      throw new BadRequestException('Invalid callSessionId');
     }
+    if (typeof this.prisma?.callSession?.findFirst !== 'function') {
+      throw new ForbiddenException('Access denied: call session ownership cannot be verified');
+    }
+    const session = await this.prisma.callSession.findFirst({
+      where: { id: cleanSessionId },
+    });
+    if (!session) {
+      throw new NotFoundException(`Call session with ID '${cleanSessionId}' not found`);
+    }
+    if (session.tenantId !== user.tenantId) {
+      throw new ForbiddenException('Access denied: call session belongs to another tenant');
+    }
+    if (customerId && session.customerId && session.customerId !== customerId) {
+      throw new ForbiddenException('Access denied: call session does not match the specified customer');
+    }
+    if (user.role === 'AGENT') {
+      if (!session.customerId) {
+        throw new ForbiddenException(
+          'Access denied: AGENT users cannot access call sessions without an assigned customer',
+        );
+      }
+      const assigned = await isCustomerAssignedToAgent(
+        this.prisma,
+        user.tenantId,
+        user.userId,
+        session.customerId,
+      );
+      if (!assigned) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to the customer for this call session',
+        );
+      }
+    }
+    return session;
   }
 
   // ── Privacy Masking Helpers ────────────────────────────────────────────────
@@ -342,26 +397,60 @@ export class DocumentDeliveryService {
       throw new BadRequestException(`Invoice #${invoice.number} is already PAID in full. Payment link not required.`);
     }
 
-    // 3. Scoped Idempotency Check
-    const effectiveBaseKey = dto.idempotencyKey ||
-      `dlv_${tenantId.slice(0, 8)}_${customer.id.slice(0, 8)}_${invoice.id.slice(0, 8)}_${requestType}_${deliveryChannel}_${dto.callSessionId || 'direct'}`;
+    // Validate CallSession ownership BEFORE idempotency lookup, payment link creation, or DB writes
+    let cleanCallSessionId: string | undefined;
+    if (dto.callSessionId !== undefined) {
+      const verifiedSession = await this.verifyCallSessionOwnership(
+        user,
+        dto.callSessionId,
+        customer.id,
+      );
+      cleanCallSessionId = verifiedSession.id;
+    }
 
-    if (!dto.resend) {
-      if (dto.idempotencyKey) {
-        const existingByKey = await this.prisma.documentDeliveryRequest.findUnique({
-          where: { idempotencyKey: dto.idempotencyKey },
-          include: { attempts: true },
-        });
-        if (existingByKey) {
-          this.logger.log(`[IDEMPOTENCY] Returning existing request ${existingByKey.id} for key ${dto.idempotencyKey}`);
-          return {
-            request: existingByKey,
-            isDuplicate: true,
-            message: 'A document delivery request with this idempotency key was already processed.',
-          };
-        }
+    const rawIdempotencyKey =
+      dto.idempotencyKey !== undefined ? dto.idempotencyKey.trim() : undefined;
+    if (dto.idempotencyKey !== undefined && !rawIdempotencyKey) {
+      throw new BadRequestException('Invalid idempotencyKey');
+    }
+    const scopedUserKey = rawIdempotencyKey
+      ? `dlv_t_${tenantId}_${rawIdempotencyKey}`
+      : undefined;
+
+    // 3. Scoped Idempotency Check
+    const effectiveBaseKey =
+      scopedUserKey ||
+      `dlv_${tenantId.slice(0, 8)}_${customer.id.slice(0, 8)}_${invoice.id.slice(0, 8)}_${requestType}_${deliveryChannel}_${cleanCallSessionId || 'direct'}`;
+
+    if (scopedUserKey && rawIdempotencyKey) {
+      const existingScoped = await this.prisma.documentDeliveryRequest.findUnique({
+        where: { idempotencyKey: scopedUserKey },
+        include: { attempts: true },
+      });
+      if (await this.assertValidIdempotencyMatch(existingScoped, user, customer.id) && !dto.resend) {
+        this.logger.log(`[IDEMPOTENCY] Returning existing request ${existingScoped!.id} for key ${rawIdempotencyKey}`);
+        return {
+          request: existingScoped,
+          isDuplicate: true,
+          message: 'A document delivery request with this idempotency key was already processed.',
+        };
       }
 
+      const existingLegacy = await this.prisma.documentDeliveryRequest.findUnique({
+        where: { idempotencyKey: rawIdempotencyKey },
+        include: { attempts: true },
+      });
+      if (await this.assertValidIdempotencyMatch(existingLegacy, user, customer.id) && !dto.resend) {
+        this.logger.log(`[IDEMPOTENCY] Returning existing request ${existingLegacy!.id} for key ${rawIdempotencyKey}`);
+        return {
+          request: existingLegacy,
+          isDuplicate: true,
+          message: 'A document delivery request with this idempotency key was already processed.',
+        };
+      }
+    }
+
+    if (!dto.resend) {
       // Time-based scoped deduplication (15 minute debounce window)
       const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
       const recentExisting = await this.prisma.documentDeliveryRequest.findFirst({
@@ -371,7 +460,7 @@ export class DocumentDeliveryService {
           invoiceId: invoice.id,
           requestType,
           deliveryChannel,
-          callSessionId: dto.callSessionId || null,
+          callSessionId: cleanCallSessionId || null,
           requestedAt: { gte: fifteenMinutesAgo },
           status: { in: [DocumentDeliveryStatus.COMPLETED, DocumentDeliveryStatus.PROCESSING] },
         },
@@ -391,7 +480,7 @@ export class DocumentDeliveryService {
 
     const idempotencyKey = dto.resend
       ? `${effectiveBaseKey}_resend_${Date.now()}`
-      : dto.idempotencyKey || `${effectiveBaseKey}_${Date.now()}`;
+      : scopedUserKey || `${effectiveBaseKey}_${Date.now()}`;
 
     // 4. Secure Short-Lived Signed PDF URL
     const appBaseUrl = baseUrl || process.env.API_BASE_URL || 'http://localhost:3000';
@@ -449,7 +538,7 @@ export class DocumentDeliveryService {
         tenantId,
         customerId: customer.id,
         invoiceId: invoice.id,
-        callSessionId: dto.callSessionId || null,
+        callSessionId: cleanCallSessionId || null,
         requestType,
         deliveryChannel,
         status: DocumentDeliveryStatus.PROCESSING,
@@ -776,17 +865,43 @@ export class DocumentDeliveryService {
     const limit = Math.min(query.limit ?? 20, 100);
     const skip = (page - 1) * limit;
 
+    let cleanQueryCustomerId: string | undefined;
+    if (query.customerId !== undefined) {
+      cleanQueryCustomerId = query.customerId.trim();
+      if (!cleanQueryCustomerId) {
+        throw new BadRequestException('Invalid customerId filter');
+      }
+    }
+
+    let cleanQuerySessionId: string | undefined;
+    if (query.callSessionId !== undefined) {
+      const verifiedSession = await this.verifyCallSessionOwnership(
+        user,
+        query.callSessionId,
+        cleanQueryCustomerId,
+      );
+      cleanQuerySessionId = verifiedSession.id;
+    }
+
     let customerFilter: any = {};
     if (role === 'AGENT') {
       const allowedCustomerIds = await this.getAgentCustomerIds(tenantId, userId);
-      customerFilter = { customerId: { in: allowedCustomerIds } };
+      if (cleanQueryCustomerId && !allowedCustomerIds.includes(cleanQueryCustomerId)) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to this customer',
+        );
+      }
+      customerFilter = cleanQueryCustomerId
+        ? { customerId: cleanQueryCustomerId }
+        : { customerId: { in: allowedCustomerIds } };
+    } else if (cleanQueryCustomerId) {
+      customerFilter = { customerId: cleanQueryCustomerId };
     }
 
     const where: any = {
       tenantId,
       ...customerFilter,
-      ...(query.customerId ? { customerId: query.customerId } : {}),
-      ...(query.callSessionId ? { callSessionId: query.callSessionId } : {}),
+      ...(cleanQuerySessionId ? { callSessionId: cleanQuerySessionId } : {}),
       ...(query.invoiceId ? { invoiceId: query.invoiceId } : {}),
       ...(query.status ? { status: query.status } : {}),
     };
@@ -826,12 +941,16 @@ export class DocumentDeliveryService {
         attempts: true,
         customer: { select: { id: true, name: true, phone: true, email: true } },
         invoice: { select: { id: true, number: true, amount: true, outstanding: true, status: true } },
-        callSession: { select: { id: true, stage: true, outcome: true } },
+        callSession: { select: { id: true, tenantId: true, stage: true, outcome: true } },
       },
     });
 
     if (!request) {
       throw new NotFoundException(`Document delivery request with ID '${id}' not found`);
+    }
+
+    if (request.callSession && (request.callSession as any).tenantId && (request.callSession as any).tenantId !== tenantId) {
+      throw new ForbiddenException('Access denied: linked call session belongs to another tenant');
     }
 
     if (role === 'AGENT') {

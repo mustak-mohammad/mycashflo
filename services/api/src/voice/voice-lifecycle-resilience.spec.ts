@@ -242,6 +242,17 @@ describe('Chotu Voice Lifecycle & Resilience - 12+ Turns Verification', () => {
           dueDate: new Date(),
         }),
       },
+      collectionCase: {
+        findMany: vi.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.tenantId === 'tenant_test_101' && where?.assignedTo === 'usr_test_101') {
+            return [{ id: 'case_101', customerId: 'cust_101', tenantId: 'tenant_test_101', assignedTo: 'usr_test_101' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
       callSession: {
         update: vi.fn().mockResolvedValue({}),
         findFirst: vi.fn().mockResolvedValue({}),

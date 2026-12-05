@@ -27,6 +27,7 @@ import {
   CallsService,
   CallQueryDto,
   CreateCallDto,
+  UpdateCallDto,
   InitiateOutboundCallDto,
   UpdateCallOutcomeDto,
 } from './calls.service.js';
@@ -228,6 +229,18 @@ export class CallsController {
   @ApiOperation({ summary: 'Record a completed or in-progress call session' })
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateCallDto) {
     return this.callsService.create(user, dto);
+  }
+
+  @Patch(':id')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Update or complete an existing call session without creating a duplicate' })
+  update(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: UpdateCallDto,
+  ) {
+    return this.callsService.update(id, user, dto);
   }
 
   @Patch(':id/outcome')

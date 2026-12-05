@@ -296,4 +296,74 @@ describe('ChotuService — Application-Wide Chatbot', () => {
       expect(res.reply).not.toContain('₹30,000');
     });
   });
+
+  describe('6. C-1 Follow-up: AGENT Call History Assignment & Revocation Scoping', () => {
+    it('filters AGENT call history by current customer assignments, excludes customerless calls, and hides revoked customers', async () => {
+      let assignedCases = [{ customerId: 'cust_assigned_01' }];
+      const storedCalls = [
+        {
+          id: 'call_assigned',
+          tenantId: 'tenant_demo',
+          userId: 'other_user',
+          customerId: 'cust_assigned_01',
+          outcome: 'PROMISE_TO_PAY',
+          duration: 65,
+          startedAt: new Date(),
+          customer: { name: 'Assigned Client' },
+        },
+        {
+          id: 'call_reassigned_former',
+          tenantId: 'tenant_demo',
+          userId: mockAgentUser.userId,
+          customerId: 'cust_revoked',
+          outcome: 'DISPUTE',
+          duration: 45,
+          startedAt: new Date(),
+          customer: { name: 'Revoked Secret Client' },
+        },
+        {
+          id: 'call_customerless',
+          tenantId: 'tenant_demo',
+          userId: mockAgentUser.userId,
+          customerId: null,
+          outcome: 'OTHER',
+          duration: 20,
+          startedAt: new Date(),
+          customer: null,
+        },
+      ];
+
+      mockPrisma.collectionCase.findMany.mockImplementation(async (args: any) => {
+        if (args?.where?.assignedTo === mockAgentUser.userId && args?.select) return assignedCases;
+        return [];
+      });
+      mockPrisma.followUpTask.findMany.mockResolvedValue([]);
+      mockPrisma.customer.findMany.mockResolvedValue([]);
+      mockPrisma.callSession.findMany.mockImplementation(async ({ where }: any) => {
+        const inList = where?.customerId?.in;
+        return storedCalls.filter(
+          (c) =>
+            c.tenantId === where?.tenantId &&
+            (!Array.isArray(inList) || (c.customerId !== null && inList.includes(c.customerId))),
+        );
+      });
+
+      const assignedRes = await service.processChat(mockAgentUser, {
+        message: 'Show my collections and follow-up status',
+      });
+      expect(assignedRes.reply).toContain('Assigned Client');
+      expect(assignedRes.reply).not.toContain('Revoked Secret Client');
+      expect(assignedRes.reply).not.toContain('• Client:');
+
+      // Reassign/revoke customer -> formerly assigned call must no longer appear
+      assignedCases = [];
+      mockPrisma.callSession.findMany.mockClear();
+      const revokedRes = await service.processChat(mockAgentUser, {
+        message: 'Show my collections and follow-up status',
+      });
+      expect(revokedRes.reply).not.toContain('Assigned Client');
+      expect(revokedRes.reply).not.toContain('Revoked Secret Client');
+      expect(mockPrisma.callSession.findMany).not.toHaveBeenCalled();
+    });
+  });
 });

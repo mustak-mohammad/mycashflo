@@ -5,6 +5,7 @@ import { CurrentUser } from './auth/current-user.decorator.js';
 import type { AuthUser } from './auth/current-user.decorator.js';
 import { PrismaService } from './prisma/prisma.service.js';
 import { AuditLogsService } from './audit-logs/audit-logs.service.js';
+import { getAgentAssignedCustomerIds } from './common/agent-assignment.util.js';
 
 /** Health-check and dashboard endpoints */
 @ApiTags('health')
@@ -45,28 +46,7 @@ export class AppController {
 
     let allowedCustomerIds: string[] | null = null;
     if (role === 'AGENT') {
-      try {
-        const [assignedCases, assignedTasks] = await Promise.all([
-          this.prisma.collectionCase?.findMany
-            ? this.prisma.collectionCase.findMany({
-                where: { tenantId, assignedTo: userId },
-                select: { customerId: true },
-              })
-            : [],
-          this.prisma.followUpTask?.findMany
-            ? this.prisma.followUpTask.findMany({
-                where: { tenantId, assignedTo: userId, customerId: { not: null } },
-                select: { customerId: true },
-              })
-            : [],
-        ]);
-        const allowed = new Set<string>();
-        (assignedCases || []).forEach((c: any) => c.customerId && allowed.add(c.customerId));
-        (assignedTasks || []).forEach((t: any) => t.customerId && allowed.add(t.customerId));
-        allowedCustomerIds = Array.from(allowed);
-      } catch {
-        allowedCustomerIds = [];
-      }
+      allowedCustomerIds = await getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
     }
 
     const assignedCustomerFilter = allowedCustomerIds ? { customerId: { in: allowedCustomerIds } } : {};

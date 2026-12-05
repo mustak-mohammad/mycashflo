@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { getAgentAssignedCustomerIds as resolveAgentAssignedCustomerIds } from '../common/agent-assignment.util.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { ChotuChatRequestDto, ChotuChatResponseDto } from './dto/chotu-chat.dto.js';
 import { InvoiceStatus, PaymentStatus } from '@prisma/client';
@@ -206,26 +207,7 @@ export class ChotuService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   private async getAgentAssignedCustomerIds(user: AuthUser): Promise<string[]> {
-    const { tenantId, userId } = user;
-    const [assignedCases, assignedTasks] = await Promise.all([
-      this.prisma.collectionCase.findMany({
-        where: { tenantId, assignedTo: userId },
-        select: { customerId: true },
-      }),
-      this.prisma.followUpTask.findMany({
-        where: { tenantId, assignedTo: userId },
-        select: { customerId: true },
-      }),
-    ]);
-
-    const ids = new Set<string>();
-    for (const c of (assignedCases || [])) {
-      if (c?.customerId) ids.add(c.customerId);
-    }
-    for (const t of (assignedTasks || [])) {
-      if (t?.customerId) ids.add(t.customerId);
-    }
-    return Array.from(ids);
+    return resolveAgentAssignedCustomerIds(this.prisma, user.tenantId, user.userId);
   }
 
   private async resolveRecordContext(
@@ -634,6 +616,10 @@ export class ChotuService {
       taskWhere.assignedTo = userId;
     }
 
+    const allowedCustomerIds = isAgent
+      ? (agentCustomerIds ?? (await this.getAgentAssignedCustomerIds(user)))
+      : null;
+
     const [openCases, pendingTasks, recentCalls] = await Promise.all([
       this.prisma.collectionCase.findMany({
         where: caseWhere,
@@ -647,12 +633,16 @@ export class ChotuService {
         orderBy: { dueDate: 'asc' },
         take: 5,
       }),
-      this.prisma.callSession.findMany({
-        where: isAgent ? { tenantId, userId } : { tenantId },
-        orderBy: { startedAt: 'desc' },
-        take: 3,
-        include: { customer: { select: { name: true } } },
-      }),
+      isAgent && (!allowedCustomerIds || allowedCustomerIds.length === 0)
+        ? Promise.resolve([])
+        : this.prisma.callSession.findMany({
+            where: isAgent
+              ? { tenantId, customerId: { in: allowedCustomerIds! } }
+              : { tenantId },
+            orderBy: { startedAt: 'desc' },
+            take: 3,
+            include: { customer: { select: { name: true } } },
+          }),
     ]);
 
     let reply = `### 📋 Collections & Follow-Up Status (${isAgent ? 'Your Assignments' : 'Organization Overview'})\n\n`;

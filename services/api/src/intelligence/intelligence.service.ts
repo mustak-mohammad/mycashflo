@@ -1,7 +1,11 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
+import {
+  isCollectionCaseActiveStatus,
+  isCustomerAssignedToAgent,
+} from '../common/agent-assignment.util.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { ActionRisk, ProposalStatus, NotificationChannel, CasePriority, InvoiceStatus, ConsentState } from '@prisma/client';
 import { IsOptional, IsString, IsBoolean, IsObject, IsEnum } from 'class-validator';
@@ -229,6 +233,52 @@ export class IntelligenceService {
     ];
   }
 
+  private async assertAgentCustomerAccess(
+    user: AuthUser,
+    customerId?: string | null,
+    collectionCaseId?: string | null,
+  ): Promise<void> {
+    if (user.role !== 'AGENT') {
+      return;
+    }
+    const cleanCustomerId = customerId?.trim() || undefined;
+    if (!cleanCustomerId) {
+      throw new ForbiddenException(
+        'Access denied: AGENT users must specify an assigned customer',
+      );
+    }
+    const assigned = await isCustomerAssignedToAgent(
+      this.prisma,
+      user.tenantId,
+      user.userId,
+      cleanCustomerId,
+    );
+    if (!assigned) {
+      throw new ForbiddenException(
+        'Access denied: You are not assigned to this customer',
+      );
+    }
+    if (collectionCaseId?.trim()) {
+      const colCase = await this.prisma.collectionCase?.findFirst?.({
+        where: { id: collectionCaseId.trim(), tenantId: user.tenantId },
+      });
+      if (colCase && colCase.assignedTo !== user.userId) {
+        throw new ForbiddenException(
+          'Access denied: Collection case is not assigned to you',
+        );
+      }
+      if (
+        colCase &&
+        colCase.status !== undefined &&
+        !isCollectionCaseActiveStatus(colCase.status)
+      ) {
+        throw new ForbiddenException(
+          'Access denied: Collection case is not active',
+        );
+      }
+    }
+  }
+
   /**
    * Tool Execution Router with Consequential Action Confirmation Guard.
    */
@@ -241,6 +291,26 @@ export class IntelligenceService {
 
     if (!toolDef) {
       throw new BadRequestException(`Unknown AI tool: '${toolName}'`);
+    }
+
+    const customerScopedTools = new Set([
+      'get_customer_balance',
+      'get_overdue_invoices',
+      'get_customer_summary',
+      'create_follow_up_task',
+      'record_payment_promise',
+      'dispute_invoice',
+      'dispatch_reminder',
+      'record_cease_contact',
+    ]);
+    if (customerScopedTools.has(toolName)) {
+      await this.assertAgentCustomerAccess(
+        user,
+        typeof parameters?.customerId === 'string' ? parameters.customerId : undefined,
+        typeof parameters?.collectionCaseId === 'string'
+          ? parameters.collectionCaseId
+          : undefined,
+      );
     }
 
     // ── Consequential Action Confirmation Check ──────────────────────────────
@@ -284,19 +354,19 @@ export class IntelligenceService {
     let result: any;
     switch (toolName) {
       case 'get_customer_balance':
-        result = await this.toolGetCustomerBalance(tenantId, parameters.customerId);
+        result = await this.toolGetCustomerBalance(user, parameters.customerId);
         break;
 
       case 'get_overdue_invoices':
         result = await this.toolGetOverdueInvoices(
-          tenantId,
+          user,
           parameters.customerId,
           parameters.minDaysOverdue,
         );
         break;
 
       case 'get_customer_summary':
-        result = await this.toolGetCustomerSummary(tenantId, parameters.customerId);
+        result = await this.toolGetCustomerSummary(user, parameters.customerId);
         break;
 
       case 'create_follow_up_task':
@@ -355,7 +425,9 @@ export class IntelligenceService {
 
   // ── Tool Implementations ───────────────────────────────────────────────────
 
-  private async toolGetCustomerBalance(tenantId: string, customerId: string) {
+  private async toolGetCustomerBalance(user: AuthUser, customerId: string) {
+    await this.assertAgentCustomerAccess(user, customerId);
+    const { tenantId } = user;
     const customer = await this.prisma.customer.findFirst({
       where: { id: customerId, tenantId },
       include: {
@@ -396,7 +468,9 @@ export class IntelligenceService {
     };
   }
 
-  private async toolGetOverdueInvoices(tenantId: string, customerId: string, minDaysOverdue = 0) {
+  private async toolGetOverdueInvoices(user: AuthUser, customerId: string, minDaysOverdue = 0) {
+    await this.assertAgentCustomerAccess(user, customerId);
+    const { tenantId } = user;
     const customer = await this.prisma.customer.findFirst({
       where: { id: customerId, tenantId },
     });
@@ -442,7 +516,9 @@ export class IntelligenceService {
     };
   }
 
-  private async toolGetCustomerSummary(tenantId: string, customerId: string) {
+  private async toolGetCustomerSummary(user: AuthUser, customerId: string) {
+    await this.assertAgentCustomerAccess(user, customerId);
+    const { tenantId } = user;
     const [customer, collectionCases, calls, promises, notifications] = await Promise.all([
       this.prisma.customer.findFirst({
         where: { id: customerId, tenantId },
@@ -490,6 +566,7 @@ export class IntelligenceService {
   }
 
   private async toolCreateFollowUpTask(user: AuthUser, params: any) {
+    await this.assertAgentCustomerAccess(user, params?.customerId, params?.collectionCaseId);
     const { tenantId, userId } = user;
     const customer = await this.prisma.customer.findFirst({
       where: { id: params.customerId, tenantId },
@@ -524,6 +601,7 @@ export class IntelligenceService {
   }
 
   private async toolRecordPaymentPromise(user: AuthUser, params: any) {
+    await this.assertAgentCustomerAccess(user, params?.customerId);
     const { tenantId, userId } = user;
     const [customer, invoice] = await Promise.all([
       this.prisma.customer.findFirst({ where: { id: params.customerId, tenantId } }),
@@ -587,6 +665,7 @@ export class IntelligenceService {
   }
 
   private async toolDisputeInvoice(user: AuthUser, params: any) {
+    await this.assertAgentCustomerAccess(user, params?.customerId);
     const { tenantId } = user;
     const [customer, invoice] = await Promise.all([
       this.prisma.customer.findFirst({ where: { id: params.customerId, tenantId } }),
@@ -649,6 +728,7 @@ export class IntelligenceService {
   }
 
   private async toolDispatchReminder(user: AuthUser, params: any) {
+    await this.assertAgentCustomerAccess(user, params?.customerId);
     const customer = await this.prisma.customer.findFirst({
       where: { id: params.customerId, tenantId: user.tenantId },
     });
@@ -665,10 +745,11 @@ export class IntelligenceService {
   }
 
   private async toolRecordCeaseContact(user: AuthUser, params: any) {
-    const { tenantId, userId } = user;
     if (!params.customerId) {
       throw new BadRequestException('customerId is required to record cease contact');
     }
+    await this.assertAgentCustomerAccess(user, params.customerId);
+    const { tenantId, userId } = user;
 
     const customer = await this.prisma.customer.findFirst({
       where: { id: params.customerId, tenantId },
@@ -1064,7 +1145,7 @@ export class IntelligenceService {
         query.includes('how much') ||
         query.includes('outstanding')
       ) {
-        const bal = await this.toolGetCustomerBalance(tenantId, customer.id);
+        const bal = await this.toolGetCustomerBalance(user, customer.id);
         return {
           reply: `${customer.name} has a total outstanding balance of ₹${bal.outstandingBalance.toLocaleString('en-IN')}, of which ₹${bal.totalOverdueAmount.toLocaleString('en-IN')} is currently overdue across ${bal.overdueInvoiceCount} invoice(s).`,
           toolCalled: 'get_customer_balance',
@@ -1073,7 +1154,7 @@ export class IntelligenceService {
       }
 
       if (query.includes('overdue') || query.includes('invoices')) {
-        const overdue = await this.toolGetOverdueInvoices(tenantId, customer.id);
+        const overdue = await this.toolGetOverdueInvoices(user, customer.id);
         const invSummary = overdue.invoices
           .map((i) => `• ${i.number}: ₹${i.outstanding.toLocaleString('en-IN')} (${i.daysOverdue} days overdue)`)
           .join('\n');
@@ -1085,7 +1166,7 @@ export class IntelligenceService {
       }
 
       if (query.includes('summary') || query.includes('profile') || query.includes('history')) {
-        const summary = await this.toolGetCustomerSummary(tenantId, customer.id);
+        const summary = await this.toolGetCustomerSummary(user, customer.id);
         return {
           reply: `Account Summary for ${customer.name}:\nOutstanding: ₹${summary.customer.outstandingBalance.toLocaleString('en-IN')}\nRecent Calls: ${summary.recentCalls.length}\nPromises: ${summary.recentPromises.length}`,
           toolCalled: 'get_customer_summary',

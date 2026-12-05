@@ -110,6 +110,7 @@ export const callsApi = {
   },
 
   create: (data: {
+    callSessionId?: string
     customerId?: string
     collectionCaseId?: string
     duration?: number
@@ -121,6 +122,22 @@ export const callsApi = {
     livekitRoom?: string
     recordingEgressId?: string
   }) => client.post<CallSession>('/calls', data).then((r) => r.data),
+
+  update: (
+    id: string,
+    data: {
+      customerId?: string
+      collectionCaseId?: string
+      duration?: number
+      outcome?: string
+      transcript?: string
+      summary?: string
+      stage?: string
+      metadata?: Record<string, any>
+      livekitRoom?: string
+      recordingEgressId?: string
+    },
+  ) => client.patch<CallSession>(`/calls/${id}`, data).then((r) => r.data),
 
   updateOutcome: (id: string, outcome: string, notes?: string) =>
     client.patch<CallSession>(`/calls/${id}/outcome`, { outcome, notes }).then((r) => r.data),

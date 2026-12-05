@@ -10,6 +10,7 @@ import { Type } from 'class-transformer';
 
 import { validateCompanyContactNumber } from '../integrations/adapters/whatsapp-cloud.adapter.js';
 import { evaluateCustomerConsent } from '../common/consent-policy.js';
+import { isCustomerAssignedToAgent } from '../common/agent-assignment.util.js';
 import {
   WhatsAppInboundSafetyService,
   type InboundResolutionResult,
@@ -498,19 +499,13 @@ export class NotificationsService {
     }
 
     if (user.role === 'AGENT') {
-      const [assignedCase, assignedTask] = await Promise.all([
-        this.prisma.collectionCase?.findFirst
-          ? this.prisma.collectionCase.findFirst({
-              where: { tenantId, customerId: customer.id, assignedTo: userId },
-            })
-          : null,
-        this.prisma.followUpTask?.findFirst
-          ? this.prisma.followUpTask.findFirst({
-              where: { tenantId, customerId: customer.id, assignedTo: userId },
-            })
-          : null,
-      ]);
-      if (!assignedCase && !assignedTask) {
+      const assigned = await isCustomerAssignedToAgent(
+        this.prisma,
+        tenantId,
+        userId,
+        customer.id,
+      );
+      if (!assigned) {
         throw new ForbiddenException('Access denied: You are not assigned to this customer');
       }
     }

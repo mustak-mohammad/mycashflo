@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   UnauthorizedException,
   ServiceUnavailableException,
   InternalServerErrorException,
@@ -31,7 +32,11 @@ import {
   DocumentDeliveryStatus,
 } from '@prisma/client';
 import type { AuthUser } from '../auth/current-user.decorator.js';
-import { IsOptional, IsString, IsObject, IsNumber } from 'class-validator';
+import { IsOptional, IsString, IsObject, IsNumber, IsNotEmpty, IsIn } from 'class-validator';
+import {
+  isCollectionCaseActiveStatus,
+  isCustomerAssignedToAgent,
+} from '../common/agent-assignment.util.js';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export type ConversationStage =
@@ -224,6 +229,11 @@ export class VoiceTokenDto {
   @IsString()
   roomName?: string;
 
+  @ApiPropertyOptional({ example: 'call_123', description: 'Persisted call session ID for room ownership verification' })
+  @IsOptional()
+  @IsString()
+  callSessionId?: string;
+
   @ApiPropertyOptional({ example: 900, description: 'Token TTL in seconds (default: 900s / 15m, max: 3600s)' })
   @IsOptional()
   @IsNumber()
@@ -231,14 +241,20 @@ export class VoiceTokenDto {
 
   @ApiPropertyOptional({ enum: ['AGENT', 'CUSTOMER', 'OBSERVER'], default: 'AGENT' })
   @IsOptional()
-  @IsString()
+  @IsIn(['AGENT', 'CUSTOMER', 'OBSERVER'])
   role?: 'AGENT' | 'CUSTOMER' | 'OBSERVER';
 }
 
 export class AgentDispatchDto {
   @ApiProperty({ description: 'Target LiveKit room name for Chotu AI voice agent' })
   @IsString()
+  @IsNotEmpty()
   roomName: string;
+
+  @ApiPropertyOptional({ description: 'Optional persisted call session ID associated with the room' })
+  @IsOptional()
+  @IsString()
+  callSessionId?: string;
 
   @ApiPropertyOptional({ description: 'Agent worker name', default: 'chotu-voice-agent' })
   @IsOptional()
@@ -308,17 +324,19 @@ export interface ConversationTurnResult {
 export class StartRecordingDto {
   @ApiProperty({ description: 'LiveKit room name to record' })
   @IsString()
+  @IsNotEmpty()
   roomName: string;
 
-  @ApiPropertyOptional({ description: 'Call session id to attach the recording to' })
-  @IsOptional()
+  @ApiProperty({ description: 'Persisted tenant-owned call session id to attach the recording to' })
   @IsString()
-  callSessionId?: string;
+  @IsNotEmpty()
+  callSessionId: string;
 }
 
 export class StopRecordingDto {
   @ApiProperty({ description: 'Egress job id returned when recording started' })
   @IsString()
+  @IsNotEmpty()
   egressId: string;
 
   @ApiPropertyOptional({ description: 'Call session id to mark as processing' })
@@ -339,37 +357,287 @@ export class VoiceService {
     @Optional() private readonly documentDeliveryService?: DocumentDeliveryService,
   ) {}
 
+  private assertAuthContext(user: AuthUser): { tenantId: string; userId: string; role: string } {
+    const tenantId = user?.tenantId?.trim();
+    const userId = user?.userId?.trim();
+    if (!tenantId || !userId) {
+      throw new ForbiddenException('Authenticated tenant context is required');
+    }
+    return { tenantId, userId, role: user.role };
+  }
+
+  private async assertAgentSessionAccess(user: AuthUser, session: any): Promise<void> {
+    if (user.role !== 'AGENT') {
+      return;
+    }
+    if (!session?.customerId) {
+      throw new ForbiddenException(
+        'Access denied: AGENT users cannot access call sessions without an assigned customer',
+      );
+    }
+    const assigned = await isCustomerAssignedToAgent(
+      this.prisma,
+      user.tenantId,
+      user.userId,
+      session.customerId,
+    );
+    if (!assigned) {
+      throw new ForbiddenException(
+        'Access denied: You are not assigned to the customer for this call session',
+      );
+    }
+  }
+
+  private async findCallSessions(where: Record<string, any>): Promise<any[]> {
+    if (typeof this.prisma?.callSession?.findMany === 'function') {
+      return (await this.prisma.callSession.findMany({ where })) ?? [];
+    }
+    if (typeof this.prisma?.callSession?.findFirst === 'function') {
+      const match = await this.prisma.callSession.findFirst({ where });
+      return match ? [match] : [];
+    }
+    return [];
+  }
+
+  private async verifyTenantCustomerAndCase(
+    user: AuthUser,
+    customerId?: string,
+    collectionCaseId?: string,
+    options?: { enforceAgentAssignment?: boolean },
+  ): Promise<{ customerId?: string; collectionCaseId?: string }> {
+    const { tenantId, userId, role } = this.assertAuthContext(user);
+    const cleanCustomerId = customerId?.trim() || undefined;
+    const cleanCaseId = collectionCaseId?.trim() || undefined;
+
+    if (customerId !== undefined && !cleanCustomerId) {
+      throw new BadRequestException('Invalid customerId');
+    }
+    if (collectionCaseId !== undefined && !cleanCaseId) {
+      throw new BadRequestException('Invalid collectionCaseId');
+    }
+
+    if (cleanCustomerId) {
+      const customer = await this.prisma.customer?.findFirst?.({
+        where: { id: cleanCustomerId, tenantId },
+      });
+      if (!customer) {
+        throw new NotFoundException('Customer not found in current tenant');
+      }
+      if (customer.tenantId && customer.tenantId !== tenantId) {
+        throw new ForbiddenException('Access denied: customer belongs to another tenant');
+      }
+    }
+
+    let resolvedCaseCustomerId: string | undefined;
+    if (cleanCaseId) {
+      const colCase = await this.prisma.collectionCase?.findFirst?.({
+        where: { id: cleanCaseId, tenantId },
+      });
+      if (!colCase) {
+        throw new NotFoundException('Collection case not found in current tenant');
+      }
+      if (colCase.tenantId && colCase.tenantId !== tenantId) {
+        throw new ForbiddenException('Access denied: collection case belongs to another tenant');
+      }
+      if (cleanCustomerId && colCase.customerId && colCase.customerId !== cleanCustomerId) {
+        throw new BadRequestException('Collection case does not belong to the specified customer');
+      }
+      if (role === 'AGENT' && colCase.assignedTo !== userId) {
+        throw new ForbiddenException(
+          'Access denied: collection case is not assigned to you',
+        );
+      }
+      if (
+        role === 'AGENT' &&
+        colCase.status !== undefined &&
+        !isCollectionCaseActiveStatus(colCase.status)
+      ) {
+        throw new ForbiddenException('Access denied: collection case is not active');
+      }
+      resolvedCaseCustomerId = colCase.customerId || undefined;
+    }
+
+    const effectiveCustomerId = cleanCustomerId ?? resolvedCaseCustomerId;
+    if (role === 'AGENT' && options?.enforceAgentAssignment) {
+      if (!effectiveCustomerId) {
+        throw new ForbiddenException(
+          'AGENT users cannot initiate or access voice sessions without an assigned customer',
+        );
+      }
+      const assigned = await isCustomerAssignedToAgent(
+        this.prisma,
+        tenantId,
+        userId,
+        effectiveCustomerId,
+      );
+      if (!assigned) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to this customer',
+        );
+      }
+    }
+
+    return {
+      customerId: effectiveCustomerId,
+      collectionCaseId: cleanCaseId,
+    };
+  }
+
+  private async verifyCallSessionAndRoomOwnership(
+    tenantId: string,
+    opts: {
+      callSessionId?: string;
+      roomName?: string;
+      customerId?: string;
+      collectionCaseId?: string;
+      requireSession?: boolean;
+      requireRoomMatch?: boolean;
+    },
+  ): Promise<any | null> {
+    const sessionId = opts.callSessionId?.trim() || undefined;
+    const requestedRoom = opts.roomName?.trim() || undefined;
+
+    if (opts.callSessionId !== undefined && !sessionId) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
+    if (opts.roomName !== undefined && !requestedRoom) {
+      throw new BadRequestException('Invalid roomName');
+    }
+
+    if (opts.requireSession && !sessionId) {
+      throw new BadRequestException('callSessionId is required');
+    }
+
+    if (sessionId) {
+      const matches = await this.findCallSessions({ id: sessionId });
+      const session = matches[0];
+      if (!session) {
+        throw new NotFoundException('Call session not found');
+      }
+      if (session.tenantId !== tenantId) {
+        throw new ForbiddenException('Access denied: call session belongs to another tenant');
+      }
+      if (opts.customerId && session.customerId && session.customerId !== opts.customerId) {
+        throw new ForbiddenException('Access denied: call session does not match specified customer');
+      }
+      if (
+        opts.collectionCaseId &&
+        session.collectionCaseId &&
+        session.collectionCaseId !== opts.collectionCaseId
+      ) {
+        throw new ForbiddenException(
+          'Access denied: call session does not match specified collection case',
+        );
+      }
+      if (requestedRoom) {
+        if (!session.livekitRoom || session.livekitRoom !== requestedRoom) {
+          throw new ForbiddenException(
+            'Access denied: call session does not own the requested LiveKit room',
+          );
+        }
+        const roomMatches = await this.findCallSessions({ livekitRoom: requestedRoom });
+        if (roomMatches.some((s) => s.tenantId !== tenantId)) {
+          throw new ForbiddenException('Access denied: LiveKit room is claimed by another tenant');
+        }
+      } else if (opts.requireRoomMatch && !session.livekitRoom) {
+        throw new ForbiddenException('Call session does not have an assigned LiveKit room');
+      }
+      return session;
+    }
+
+    if (requestedRoom) {
+      const roomMatches = await this.findCallSessions({ livekitRoom: requestedRoom });
+      if (roomMatches.length === 0) {
+        throw new ForbiddenException(
+          'Access denied: LiveKit room is not associated with a persisted tenant call session',
+        );
+      }
+      if (roomMatches.some((s) => s.tenantId !== tenantId)) {
+        throw new ForbiddenException('Access denied: LiveKit room belongs to another tenant');
+      }
+      if (
+        opts.customerId &&
+        !roomMatches.some((s) => !s.customerId || s.customerId === opts.customerId)
+      ) {
+        throw new ForbiddenException(
+          'Access denied: LiveKit room belongs to a different customer in this tenant',
+        );
+      }
+      if (
+        opts.collectionCaseId &&
+        !roomMatches.some((s) => !s.collectionCaseId || s.collectionCaseId === opts.collectionCaseId)
+      ) {
+        throw new ForbiddenException(
+          'Access denied: LiveKit room belongs to a different collection case in this tenant',
+        );
+      }
+      return roomMatches[0];
+    }
+
+    if (opts.requireRoomMatch) {
+      throw new BadRequestException('roomName is required');
+    }
+
+    return null;
+  }
+
   async generateToken(user: AuthUser, dto: VoiceTokenDto) {
+    const { tenantId, userId, role: authRole } = this.assertAuthContext(user);
+    const requestedTokenRole = dto.role || 'AGENT';
+
+    if (
+      requestedTokenRole !== 'AGENT' &&
+      requestedTokenRole !== 'CUSTOMER' &&
+      requestedTokenRole !== 'OBSERVER'
+    ) {
+      throw new ForbiddenException(`Unsupported voice token role '${requestedTokenRole}'`);
+    }
+
+    if (
+      requestedTokenRole === 'OBSERVER' &&
+      authRole !== 'ADMIN' &&
+      authRole !== 'SUPER_ADMIN'
+    ) {
+      throw new ForbiddenException(
+        'Access denied: Only ADMIN and SUPER_ADMIN users may request OBSERVER access',
+      );
+    }
+
+    if (dto.callSessionId !== undefined && !dto.callSessionId.trim()) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
+    if (dto.roomName !== undefined && !dto.roomName.trim()) {
+      throw new BadRequestException('Invalid roomName');
+    }
+
+    const isRejoiningExisting = Boolean(dto.callSessionId?.trim() || dto.roomName?.trim());
+    const { customerId: verifiedCustomerId, collectionCaseId: verifiedCaseId } =
+      await this.verifyTenantCustomerAndCase(user, dto.customerId, dto.collectionCaseId, {
+        enforceAgentAssignment: !isRejoiningExisting,
+      });
+
+    const verifiedSession = await this.verifyCallSessionAndRoomOwnership(tenantId, {
+      callSessionId: dto.callSessionId,
+      roomName: dto.roomName,
+      customerId: verifiedCustomerId,
+      collectionCaseId: verifiedCaseId,
+    });
+
+    if (verifiedSession) {
+      await this.assertAgentSessionAccess(user, verifiedSession);
+    } else if (authRole === 'AGENT' && !verifiedCustomerId) {
+      throw new ForbiddenException(
+        'AGENT users cannot initiate Quick Calls without an assigned customer',
+      );
+    }
+
     const livekitUrl = this.config.get<string>('LIVEKIT_URL');
     const livekitApiKey = this.config.get<string>('LIVEKIT_API_KEY');
     const livekitApiSecret = this.config.get<string>('LIVEKIT_API_SECRET');
 
-    const role = dto.role || 'AGENT';
+    const role = requestedTokenRole;
     // Short-lived token with minimum permissions: default 900s (15m), bounded between 60s and 3600s
     const ttlSeconds = Math.max(60, Math.min(dto.ttlSeconds || 900, 3600));
-
-    const roomName =
-      dto.roomName ||
-      `mcf-${user.tenantId}-${dto.customerId ?? 'general'}-${Date.now().toString(36)}`;
-
-    let participantName = `Agent (${user.role})`;
-    let participantIdentity = `agent-${user.userId}`;
-
-    if (role === 'CUSTOMER') {
-      participantName = 'Customer Participant';
-      participantIdentity = `customer-${dto.customerId || Date.now()}`;
-    } else if (role === 'OBSERVER') {
-      participantName = `Supervisor (${user.name || user.role})`;
-      participantIdentity = `observer-${user.userId}`;
-    }
-
-    const metadataObj = {
-      tenantId: user.tenantId,
-      userId: user.userId,
-      customerId: dto.customerId,
-      collectionCaseId: dto.collectionCaseId,
-      role,
-    };
 
     const isPlaceholder = (val?: string) =>
       !val ||
@@ -388,6 +656,59 @@ export class VoiceService {
       this.logger.warn('LiveKit token generation rejected: LiveKit credentials are not configured');
       throw new ServiceUnavailableException('LiveKit voice service is not configured');
     }
+
+    let activeSession = verifiedSession;
+    let roomName = activeSession?.livekitRoom as string | undefined;
+
+    if (!roomName) {
+      const effectiveCustomerId = verifiedCustomerId ?? activeSession?.customerId;
+      roomName = `mcf-${tenantId}-${effectiveCustomerId ?? 'general'}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
+      if (activeSession) {
+        if (typeof this.prisma?.callSession?.updateMany === 'function') {
+          await this.prisma.callSession.updateMany({
+            where: { id: activeSession.id, tenantId },
+            data: { livekitRoom: roomName },
+          });
+        } else if (typeof this.prisma?.callSession?.update === 'function') {
+          await this.prisma.callSession.update({
+            where: { id: activeSession.id },
+            data: { livekitRoom: roomName },
+          });
+        }
+      } else if (typeof this.prisma?.callSession?.create === 'function') {
+        activeSession = await this.prisma.callSession.create({
+          data: {
+            tenantId,
+            userId,
+            customerId: effectiveCustomerId ?? null,
+            collectionCaseId: verifiedCaseId ?? null,
+            livekitRoom: roomName,
+            stage: 'GREETING_AND_VERIFICATION',
+          },
+        });
+      }
+    }
+
+    let participantName = `Agent (${user.role})`;
+    let participantIdentity = `agent-${userId}`;
+
+    if (role === 'CUSTOMER') {
+      participantName = 'Customer Participant';
+      participantIdentity = `customer-${verifiedCustomerId || activeSession?.customerId || Date.now()}`;
+    } else if (role === 'OBSERVER') {
+      participantName = `Supervisor (${user.name || user.role})`;
+      participantIdentity = `observer-${userId}`;
+    }
+
+    const metadataObj = {
+      tenantId,
+      userId,
+      callSessionId: activeSession?.id,
+      customerId: verifiedCustomerId ?? activeSession?.customerId,
+      collectionCaseId: verifiedCaseId ?? activeSession?.collectionCaseId,
+      role,
+    };
 
     let token = '';
     try {
@@ -418,6 +739,7 @@ export class VoiceService {
     return {
       token,
       roomName,
+      callSessionId: activeSession?.id,
       url: livekitUrl!,
       identity: participantIdentity,
       name: participantName,
@@ -433,6 +755,29 @@ export class VoiceService {
    * Development simulation requires explicit ALLOW_DEV_LIVEKIT_SIMULATION=true and non-production NODE_ENV.
    */
   async dispatchAgent(user: AuthUser, dto: AgentDispatchDto) {
+    const { tenantId, userId } = this.assertAuthContext(user);
+    await this.verifyTenantCustomerAndCase(
+      user,
+      typeof dto.metadata?.customerId === 'string' ? dto.metadata.customerId : undefined,
+      typeof dto.metadata?.collectionCaseId === 'string'
+        ? dto.metadata.collectionCaseId
+        : undefined,
+      { enforceAgentAssignment: false },
+    );
+
+    const session = await this.verifyCallSessionAndRoomOwnership(tenantId, {
+      callSessionId: dto.callSessionId,
+      roomName: dto.roomName,
+      customerId: typeof dto.metadata?.customerId === 'string' ? dto.metadata.customerId : undefined,
+      collectionCaseId:
+        typeof dto.metadata?.collectionCaseId === 'string'
+          ? dto.metadata.collectionCaseId
+          : undefined,
+      requireRoomMatch: true,
+    });
+    await this.assertAgentSessionAccess(user, session);
+    const verifiedRoomName = session.livekitRoom as string;
+
     const livekitApiKey = this.config.get<string>('LIVEKIT_API_KEY');
     const livekitApiSecret = this.config.get<string>('LIVEKIT_API_SECRET');
     const livekitUrl = this.config.get<string>('LIVEKIT_URL');
@@ -468,21 +813,23 @@ export class VoiceService {
       dto.agentName || this.config.get<string>('LIVEKIT_AGENT_NAME') || 'chotu-voice-agent';
 
     const metadata = {
-      tenantId: user.tenantId,
-      userId: user.userId,
-      dispatchedAt: new Date().toISOString(),
       ...(dto.metadata || {}),
+      tenantId,
+      userId,
+      callSessionId: session.id,
+      dispatchedAt: new Date().toISOString(),
     };
 
     if (missingCreds) {
       if (allowDevSimulation) {
         const mockDispatchId = `disp_sim_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         this.logger.log(
-          `[SIMULATION] Chotu AI Agent dispatch simulated for room '${dto.roomName}' (Dispatch ID: ${mockDispatchId})`,
+          `[SIMULATION] Chotu AI Agent dispatch simulated for room '${verifiedRoomName}' (Dispatch ID: ${mockDispatchId})`,
         );
         return {
           dispatchId: mockDispatchId,
-          roomName: dto.roomName,
+          roomName: verifiedRoomName,
+          callSessionId: session.id,
           agentName,
           status: 'DISPATCHED_SIMULATED',
           isSimulated: true,
@@ -490,7 +837,7 @@ export class VoiceService {
       }
 
       this.logger.warn(
-        `LiveKit agent dispatch rejected for room '${dto.roomName}': LiveKit credentials are not configured`,
+        `LiveKit agent dispatch rejected for room '${verifiedRoomName}': LiveKit credentials are not configured`,
       );
       throw new ServiceUnavailableException('LiveKit agent dispatch is not configured');
     }
@@ -498,7 +845,7 @@ export class VoiceService {
     try {
       const host = livekitUrl!.replace(/^ws/, 'http');
       const client = new AgentDispatchClient(host, livekitApiKey!, livekitApiSecret!);
-      const dispatch = await client.createDispatch(dto.roomName, agentName, {
+      const dispatch = await client.createDispatch(verifiedRoomName, agentName, {
         metadata: JSON.stringify(metadata),
       });
 
@@ -507,11 +854,12 @@ export class VoiceService {
       }
 
       this.logger.log(
-        `Dispatched Chotu agent '${agentName}' to room '${dto.roomName}' (Dispatch ID: ${dispatch.id})`,
+        `Dispatched Chotu agent '${agentName}' to room '${verifiedRoomName}' (Dispatch ID: ${dispatch.id})`,
       );
       return {
         dispatchId: dispatch.id,
-        roomName: dto.roomName,
+        roomName: verifiedRoomName,
+        callSessionId: session.id,
         agentName,
         status: 'DISPATCHED',
         isSimulated: false,
@@ -519,7 +867,7 @@ export class VoiceService {
     } catch {
       // Never fall back to simulation on dispatch failure; never expose credentials in errors or logs
       this.logger.error(
-        `Failed to dispatch Chotu agent '${agentName}' to room '${dto.roomName}'`,
+        `Failed to dispatch Chotu agent '${agentName}' to room '${verifiedRoomName}'`,
       );
       throw new BadRequestException('Failed to dispatch LiveKit agent');
     }
@@ -569,8 +917,62 @@ export class VoiceService {
    * Strictly verifies call purpose, tenant data, and ensures collections calls never load dispute instructions.
    */
   async getInitialGreeting(user: AuthUser, dto: InitialGreetingDto): Promise<InitialGreetingResult> {
-    const { tenantId } = user;
+    const { tenantId, userId, role } = this.assertAuthContext(user);
     const callType: CallType = dto.callType || 'COLLECTIONS';
+    const cleanCustomerId = dto.customerId?.trim() || undefined;
+    const cleanInvoiceId = dto.invoiceId?.trim() || undefined;
+
+    if (dto.customerId !== undefined && !cleanCustomerId) {
+      throw new BadRequestException('Invalid customerId');
+    }
+    if (dto.invoiceId !== undefined && !cleanInvoiceId) {
+      throw new BadRequestException('Invalid invoiceId');
+    }
+
+    const customer = cleanCustomerId
+      ? await this.prisma.customer?.findFirst?.({
+          where: { id: cleanCustomerId, tenantId },
+        })
+      : null;
+
+    const explicitInvoice = cleanInvoiceId
+      ? await this.prisma.invoice?.findFirst?.({
+          where: { id: cleanInvoiceId, tenantId },
+        })
+      : null;
+
+    if (
+      cleanCustomerId &&
+      explicitInvoice &&
+      explicitInvoice.customerId &&
+      explicitInvoice.customerId !== cleanCustomerId
+    ) {
+      throw new BadRequestException('Invoice does not belong to the specified customer');
+    }
+
+    const resolvedCustomerId = cleanCustomerId || explicitInvoice?.customerId || undefined;
+    if (role === 'AGENT') {
+      if (cleanInvoiceId && !explicitInvoice) {
+        throw new NotFoundException('Invoice not found in current tenant');
+      }
+      if (cleanCustomerId && !customer) {
+        throw new NotFoundException('Customer not found in current tenant');
+      }
+      if (cleanInvoiceId && !resolvedCustomerId) {
+        throw new ForbiddenException('Access denied: Invoice does not belong to an assigned customer');
+      }
+      if (resolvedCustomerId) {
+        const assigned = await isCustomerAssignedToAgent(
+          this.prisma,
+          tenantId,
+          userId,
+          resolvedCustomerId,
+        );
+        if (!assigned) {
+          throw new ForbiddenException('Access denied: You are not assigned to this customer');
+        }
+      }
+    }
 
     let customerName = 'Valued Client';
     let companyName = 'Customer';
@@ -578,30 +980,28 @@ export class VoiceService {
     let invoiceNumber = 'INV-CURRENT';
     let dueDate = 'immediate';
 
-    if (dto.customerId) {
-      const customer = await this.prisma.customer.findFirst({
-        where: { id: dto.customerId, tenantId },
+    if (customer) {
+      customerName = customer.name;
+      companyName = customer.company || customer.name;
+      outstandingAmount = `₹${Number(customer.outstandingBalance).toLocaleString('en-IN')}`;
+    } else if (!cleanCustomerId && explicitInvoice?.customerId) {
+      const invoiceCustomer = await this.prisma.customer?.findFirst?.({
+        where: { id: explicitInvoice.customerId, tenantId },
       });
-      if (customer) {
-        customerName = customer.name;
-        companyName = customer.company || customer.name;
-        outstandingAmount = `₹${Number(customer.outstandingBalance).toLocaleString('en-IN')}`;
+      if (invoiceCustomer) {
+        customerName = invoiceCustomer.name;
+        companyName = invoiceCustomer.company || invoiceCustomer.name;
       }
     }
 
-    if (dto.invoiceId) {
-      const invoice = await this.prisma.invoice.findFirst({
-        where: { id: dto.invoiceId, tenantId },
-      });
-      if (invoice) {
-        invoiceNumber = invoice.number;
-        outstandingAmount = `₹${Number(invoice.outstanding).toLocaleString('en-IN')}`;
-        dueDate = invoice.dueDate.toISOString().slice(0, 10);
-      }
-    } else if (dto.customerId) {
-      const invoice = await this.prisma.invoice.findFirst({
+    if (explicitInvoice) {
+      invoiceNumber = explicitInvoice.number;
+      outstandingAmount = `₹${Number(explicitInvoice.outstanding).toLocaleString('en-IN')}`;
+      dueDate = explicitInvoice.dueDate.toISOString().slice(0, 10);
+    } else if (cleanCustomerId) {
+      const invoice = await this.prisma.invoice?.findFirst?.({
         where: {
-          customerId: dto.customerId,
+          customerId: cleanCustomerId,
           tenantId,
           status: { in: ['OVERDUE', 'OPEN', 'PARTIALLY_PAID'] },
         },
@@ -1131,32 +1531,90 @@ export class VoiceService {
     return result;
   }
 
-  /** Start recording the given LiveKit room and optionally link it to a call session. */
+  /** Start recording the given LiveKit room after verifying tenant-owned call session & room ownership. */
   async startRecording(user: AuthUser, dto: StartRecordingDto) {
-    const egressId = await this.recorder.startRoomRecording(dto.roomName);
+    const { tenantId } = this.assertAuthContext(user);
+    const session = await this.verifyCallSessionAndRoomOwnership(tenantId, {
+      callSessionId: dto.callSessionId,
+      roomName: dto.roomName,
+      requireSession: true,
+      requireRoomMatch: true,
+    });
+    await this.assertAgentSessionAccess(user, session);
 
-    if (dto.callSessionId) {
-      await this.prisma.callSession.updateMany({
-        where: { id: dto.callSessionId, tenantId: user.tenantId },
-        data: { recordingEgressId: egressId, recordingStatus: 'RECORDING' },
-      });
-    }
+    const verifiedRoomName = session.livekitRoom as string;
+    const egressId = await this.recorder.startRoomRecording(verifiedRoomName);
 
-    return { egressId, roomName: dto.roomName, status: 'RECORDING' as const };
+    await this.prisma.callSession.updateMany({
+      where: { id: session.id, tenantId },
+      data: { recordingEgressId: egressId, recordingStatus: 'RECORDING' },
+    });
+
+    return {
+      egressId,
+      callSessionId: session.id,
+      roomName: verifiedRoomName,
+      status: 'RECORDING' as const,
+    };
   }
 
-  /** Stop an in-flight recording and mark the linked call session as processing. */
+  /** Stop an in-flight recording after verifying tenant-owned persisted egress/session ownership. */
   async stopRecording(user: AuthUser, dto: StopRecordingDto) {
-    await this.recorder.stopRecording(dto.egressId);
-
-    if (dto.callSessionId) {
-      await this.prisma.callSession.updateMany({
-        where: { id: dto.callSessionId, tenantId: user.tenantId },
-        data: { recordingStatus: 'PROCESSING' },
-      });
+    const { tenantId } = this.assertAuthContext(user);
+    const egressId = dto.egressId?.trim();
+    if (!egressId) {
+      throw new BadRequestException('egressId is required');
+    }
+    if (dto.callSessionId !== undefined && !dto.callSessionId.trim()) {
+      throw new BadRequestException('Invalid callSessionId');
     }
 
-    return { egressId: dto.egressId, status: 'PROCESSING' as const };
+    const egressMatches = await this.findCallSessions({ recordingEgressId: egressId });
+    if (egressMatches.some((s) => s.tenantId !== tenantId)) {
+      throw new ForbiddenException(
+        'Access denied: egress recording belongs to another tenant',
+      );
+    }
+
+    let targetSession: any;
+    const requestedSessionId = dto.callSessionId?.trim();
+    if (requestedSessionId) {
+      const sessionMatches = await this.findCallSessions({ id: requestedSessionId });
+      targetSession = sessionMatches[0];
+      if (!targetSession) {
+        throw new NotFoundException('Call session not found');
+      }
+      if (targetSession.tenantId !== tenantId) {
+        throw new ForbiddenException('Access denied: call session belongs to another tenant');
+      }
+      if (!targetSession.recordingEgressId || targetSession.recordingEgressId !== egressId) {
+        throw new ForbiddenException(
+          'Access denied: call session does not own the requested egress recording',
+        );
+      }
+    } else {
+      if (egressMatches.length === 0) {
+        throw new ForbiddenException(
+          'Access denied: egress recording is not bound to any tenant-owned call session',
+        );
+      }
+      targetSession = egressMatches[0];
+    }
+
+    await this.assertAgentSessionAccess(user, targetSession);
+
+    await this.recorder.stopRecording(egressId);
+
+    await this.prisma.callSession.updateMany({
+      where: { id: targetSession.id, tenantId },
+      data: { recordingStatus: 'PROCESSING' },
+    });
+
+    return {
+      egressId,
+      callSessionId: targetSession.id,
+      status: 'PROCESSING' as const,
+    };
   }
 
   /**
@@ -1165,12 +1623,86 @@ export class VoiceService {
    * extracted financial fields, and loop prevention.
    */
   async processTurn(user: AuthUser, dto: ConversationTurnDto): Promise<ConversationTurnResult> {
-    const { tenantId } = user;
+    const { tenantId, userId, role } = this.assertAuthContext(user);
     const userText = (dto.userSpeech || '').trim();
     const textLower = userText.toLowerCase();
     const currentStage = dto.currentStage || 'GREETING_AND_VERIFICATION';
     const turnCount = (dto.turnCount || 0) + 1;
     const extracted: Record<string, any> = { ...(dto.extractedData || {}) };
+
+    if (dto.sessionId !== undefined && !dto.sessionId.trim()) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
+    if (dto.customerId !== undefined && !dto.customerId.trim()) {
+      throw new BadRequestException('Invalid customerId');
+    }
+    if (dto.invoiceId !== undefined && !dto.invoiceId.trim()) {
+      throw new BadRequestException('Invalid invoiceId');
+    }
+
+    const explicitCustomerId = dto.customerId?.trim() || undefined;
+    const extractedCustomerId =
+      typeof extracted.customerId === 'string' && extracted.customerId.trim()
+        ? extracted.customerId.trim()
+        : undefined;
+    const explicitInvoiceId = dto.invoiceId?.trim() || undefined;
+
+    if (explicitCustomerId && extractedCustomerId && explicitCustomerId !== extractedCustomerId) {
+      throw new ForbiddenException('Access denied: mismatched customerId in conversation turn');
+    }
+
+    let explicitInvoice: any = null;
+    if (explicitInvoiceId) {
+      explicitInvoice = await this.prisma.invoice?.findFirst?.({
+        where: { id: explicitInvoiceId, tenantId },
+      });
+      if (!explicitInvoice && role === 'AGENT') {
+        throw new NotFoundException('Invoice not found in current tenant');
+      }
+      const turnCustomer = explicitCustomerId || extractedCustomerId;
+      if (
+        explicitInvoice?.customerId &&
+        turnCustomer &&
+        explicitInvoice.customerId !== turnCustomer
+      ) {
+        throw new BadRequestException('Invoice does not belong to the specified customer');
+      }
+    }
+
+    if (dto.sessionId?.trim()) {
+      const sessionMatches = await this.findCallSessions({ id: dto.sessionId.trim() });
+      const activeSession = sessionMatches[0];
+      if (!activeSession) {
+        throw new NotFoundException('Call session not found');
+      }
+      if (activeSession.tenantId !== tenantId) {
+        throw new ForbiddenException('Access denied: call session belongs to another tenant');
+      }
+      const requestedCust = explicitCustomerId || extractedCustomerId || explicitInvoice?.customerId;
+      if (requestedCust && activeSession.customerId && activeSession.customerId !== requestedCust) {
+        throw new ForbiddenException('Access denied: call session does not match customer');
+      }
+      await this.assertAgentSessionAccess(user, activeSession);
+    } else if (role === 'AGENT') {
+      const targetCustomerId =
+        explicitCustomerId || extractedCustomerId || explicitInvoice?.customerId || undefined;
+      if (explicitInvoiceId && !targetCustomerId) {
+        throw new ForbiddenException(
+          'Access denied: Invoice does not belong to an assigned customer',
+        );
+      }
+      if (targetCustomerId) {
+        const assigned = await isCustomerAssignedToAgent(
+          this.prisma,
+          tenantId,
+          userId,
+          targetCustomerId,
+        );
+        if (!assigned) {
+          throw new ForbiddenException('Access denied: You are not assigned to this customer');
+        }
+      }
+    }
 
     // 1. Resolve Customer and Invoice details if not already loaded in extractedData
     if (dto.customerId && !extracted.customerName) {
@@ -1229,7 +1761,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1261,7 +1793,7 @@ export class VoiceService {
             actionExecuted: 'UNABLE_TO_PAY',
           };
           extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-          await this.persistSessionState(dto.sessionId, result);
+          await this.persistSessionState(dto.sessionId, result, tenantId);
           return result;
         }
 
@@ -1273,7 +1805,7 @@ export class VoiceService {
           extractedData: extracted,
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
     }
@@ -1291,7 +1823,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1354,7 +1886,7 @@ export class VoiceService {
         actionExecuted: preferencePersisted ? 'CEASE_CONTACT_RECORDED' : undefined,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1370,7 +1902,7 @@ export class VoiceService {
         actionExecuted: 'TRANSFERRED_TO_HUMAN_AGENT',
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1400,7 +1932,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1419,7 +1951,7 @@ export class VoiceService {
           actionExecuted: 'CALLBACK_SCHEDULED',
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       } else {
         extracted.callbackRequested = true;
@@ -1433,7 +1965,7 @@ export class VoiceService {
           actionExecuted: 'CALLBACK_REQUESTED',
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
     }
@@ -1468,7 +2000,7 @@ export class VoiceService {
           actionExecuted: 'PAYMENT_CLAIM_LOGGED',
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       } else {
         const result: ConversationTurnResult = {
@@ -1480,7 +2012,7 @@ export class VoiceService {
           actionExecuted: 'PAYMENT_CLAIM_LOGGED',
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
     }
@@ -1498,7 +2030,7 @@ export class VoiceService {
         actionExecuted: 'DISPUTE_LOGGED',
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1567,7 +2099,7 @@ export class VoiceService {
         actionExecuted: 'DOCUMENT_DELIVERY_CANCELLED',
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 
@@ -1654,7 +2186,7 @@ export class VoiceService {
           extractedData: extracted,
         };
         extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
     }
@@ -1781,7 +2313,7 @@ export class VoiceService {
         actionExecuted: 'DELIVERY_CHANNEL_UPDATED',
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 
@@ -1821,7 +2353,7 @@ export class VoiceService {
           actionExecuted: 'DOCUMENT_DELIVERY_NO_INVOICE',
         };
         extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
 
@@ -1844,7 +2376,7 @@ export class VoiceService {
             actionExecuted: 'DOCUMENT_DELIVERY_ALREADY_PAID',
           };
           extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-          await this.persistSessionState(dto.sessionId, result);
+          await this.persistSessionState(dto.sessionId, result, tenantId);
           return result;
         }
 
@@ -1860,7 +2392,7 @@ export class VoiceService {
             actionExecuted: 'DOCUMENT_DELIVERY_CANCELLED_INVOICE',
           };
           extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-          await this.persistSessionState(dto.sessionId, result);
+          await this.persistSessionState(dto.sessionId, result, tenantId);
           return result;
         }
       }
@@ -1908,7 +2440,7 @@ export class VoiceService {
           actionExecuted: 'AWAITING_INVOICE_SELECTION',
         };
         extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
 
@@ -1939,7 +2471,7 @@ export class VoiceService {
         actionExecuted: 'REFUSAL_LOGGED',
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -1987,7 +2519,7 @@ export class VoiceService {
         actionExecuted: outcome === 'UNABLE_TO_PAY' ? 'UNABLE_TO_PAY' : undefined,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2011,7 +2543,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2036,7 +2568,7 @@ export class VoiceService {
           extractedData: extracted,
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       } else {
         const result: ConversationTurnResult = {
@@ -2047,7 +2579,7 @@ export class VoiceService {
           extractedData: extracted,
         };
         extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-        await this.persistSessionState(dto.sessionId, result);
+        await this.persistSessionState(dto.sessionId, result, tenantId);
         return result;
       }
     }
@@ -2082,7 +2614,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2107,7 +2639,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2122,7 +2654,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2135,7 +2667,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2149,7 +2681,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 
@@ -2163,7 +2695,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 
@@ -2177,7 +2709,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 
@@ -2203,7 +2735,7 @@ export class VoiceService {
         extractedData: extracted,
       };
       extracted.history.push({ role: 'agent', text: result.reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, tenantId);
       return result;
     }
 
@@ -2700,7 +3232,7 @@ export class VoiceService {
   /**
    * Persist session state into CallSession if sessionId is provided
    */
-  private async persistSessionState(sessionId?: string, result?: ConversationTurnResult) {
+  private async persistSessionState(sessionId?: string, result?: ConversationTurnResult, tenantId?: string) {
     if (!sessionId || !result) return;
     try {
       const validOutcomes = [
@@ -2714,14 +3246,22 @@ export class VoiceService {
         'UNABLE_TO_PAY',
         'PAYMENT_CLAIMED',
       ];
-      await this.prisma.callSession.update({
-        where: { id: sessionId },
-        data: {
-          stage: result.nextStage,
-          metadata: result.extractedData,
-          ...(result.outcome && validOutcomes.includes(result.outcome) ? { outcome: result.outcome as any } : {}),
-        },
-      });
+      const data = {
+        stage: result.nextStage,
+        metadata: result.extractedData,
+        ...(result.outcome && validOutcomes.includes(result.outcome) ? { outcome: result.outcome as any } : {}),
+      };
+      if (tenantId && typeof this.prisma?.callSession?.updateMany === 'function') {
+        await this.prisma.callSession.updateMany({
+          where: { id: sessionId, tenantId },
+          data,
+        });
+      } else {
+        await this.prisma.callSession.update({
+          where: { id: sessionId },
+          data,
+        });
+      }
     } catch (_) {
       // Ignore if session not found
     }
@@ -2863,7 +3403,7 @@ export class VoiceService {
         actionExecuted: 'DOCUMENT_DELIVERY_DUPLICATE_CHECKED',
       };
       extracted.history.push({ role: 'agent', text: reply, timestamp: new Date().toISOString() });
-      await this.persistSessionState(dto.sessionId, result);
+      await this.persistSessionState(dto.sessionId, result, user.tenantId);
       return result;
     }
 

@@ -92,6 +92,17 @@ describe('Phase C: Chotu AI Conversational Document Delivery Integration', () =>
         }),
         update: vi.fn(async (args: any) => args.data),
       },
+      collectionCase: {
+        findMany: vi.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.tenantId === 'tenant_democorp' && where?.assignedTo === 'user_agent_1') {
+            return [{ id: 'case_abc_01', customerId: 'cust_abc', tenantId: 'tenant_democorp', assignedTo: 'user_agent_1' }];
+          }
+          return [];
+        }),
+      },
+      followUpTask: {
+        findMany: vi.fn(async () => []),
+      },
       paymentPromise: {
         create: vi.fn(async (args: any) => {
           const promise = { id: `prom_${Date.now()}`, ...args.data };

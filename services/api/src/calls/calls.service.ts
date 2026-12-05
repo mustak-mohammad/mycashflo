@@ -16,6 +16,11 @@ import {
 } from '../common/webhook-replay.util.js';
 import { evaluateCustomerConsent } from '../common/consent-policy.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
+import {
+  getAgentAssignedCustomerIds,
+  isCollectionCaseActiveStatus,
+  isCustomerAssignedToAgent,
+} from '../common/agent-assignment.util.js';
 import { IsOptional, IsEnum, IsString, IsNumber, IsObject } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -39,6 +44,11 @@ export class CallQueryDto {
   @IsEnum(CallOutcome)
   outcome?: CallOutcome;
 
+  @ApiPropertyOptional({ description: 'Existing CallSession ID created during LiveKit token generation' })
+  @IsOptional()
+  @IsString()
+  callSessionId?: string;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
@@ -46,6 +56,68 @@ export class CallQueryDto {
 }
 
 export class CreateCallDto {
+  @ApiPropertyOptional({ description: 'Existing CallSession ID created during LiveKit token generation' })
+  @IsOptional()
+  @IsString()
+  callSessionId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  customerId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  collectionCaseId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  livekitRoom?: string;
+
+  @ApiPropertyOptional({ example: 180 })
+  @IsOptional()
+  @IsNumber()
+  duration?: number;
+
+  @ApiPropertyOptional({ enum: CallOutcome })
+  @IsOptional()
+  @IsEnum(CallOutcome)
+  outcome?: CallOutcome;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  transcript?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  summary?: string;
+
+  @ApiPropertyOptional({ description: 'Final conversation stage reached' })
+  @IsOptional()
+  @IsString()
+  stage?: string;
+
+  @ApiPropertyOptional({ description: 'Structured metadata and summary payload' })
+  @IsOptional()
+  @IsObject()
+  metadata?: Record<string, any>;
+
+  @ApiPropertyOptional({ description: 'LiveKit egress job id for the call recording' })
+  @IsOptional()
+  @IsString()
+  recordingEgressId?: string;
+
+  @ApiPropertyOptional({ description: 'Public URL of the call recording, if already available' })
+  @IsOptional()
+  @IsString()
+  recordingUrl?: string;
+}
+
+export class UpdateCallDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
@@ -200,13 +272,53 @@ export class CallsService {
     this.processedWebhookKeys.set(key, Date.now());
   }
 
+  private requireValidSessionId(id?: string): string {
+    const cleanId = id?.trim();
+    if (!cleanId) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
+    return cleanId;
+  }
+
+  private async assertAgentCallAccess(user: AuthUser, call: any): Promise<void> {
+    if (user.role !== 'AGENT') {
+      return;
+    }
+    if (!call?.customerId) {
+      throw new ForbiddenException(
+        'Access denied: AGENT users cannot access call sessions without an assigned customer',
+      );
+    }
+    const assigned = await isCustomerAssignedToAgent(
+      this.prisma,
+      user.tenantId,
+      user.userId,
+      call.customerId,
+    );
+    if (!assigned) {
+      throw new ForbiddenException(
+        'Access denied: You are not assigned to the customer for this call session',
+      );
+    }
+  }
+
   async findAll(user: AuthUser, query: CallQueryDto) {
     const { tenantId, role, userId } = user;
+    if (query.callSessionId !== undefined && !query.callSessionId.trim()) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
     const skip = (page - 1) * limit;
 
-    const agentFilter = role === 'AGENT' ? { userId } : {};
+    let agentFilter: any = {};
+    if (role === 'AGENT') {
+      const allowedCustomerIds = await getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
+      if (query.customerId && !allowedCustomerIds.includes(query.customerId)) {
+        throw new ForbiddenException('Access denied: You are not assigned to this customer');
+      }
+      agentFilter = { customerId: { in: allowedCustomerIds } };
+    }
 
     const where = {
       tenantId,
@@ -235,7 +347,18 @@ export class CallsService {
 
   async exportCsv(user: AuthUser, query: CallQueryDto): Promise<string> {
     const { tenantId, role, userId } = user;
-    const agentFilter = role === 'AGENT' ? { userId } : {};
+    if (query.callSessionId !== undefined && !query.callSessionId.trim()) {
+      throw new BadRequestException('Invalid callSessionId');
+    }
+
+    let agentFilter: any = {};
+    if (role === 'AGENT') {
+      const allowedCustomerIds = await getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
+      if (query.customerId && !allowedCustomerIds.includes(query.customerId)) {
+        throw new ForbiddenException('Access denied: You are not assigned to this customer');
+      }
+      agentFilter = { customerId: { in: allowedCustomerIds } };
+    }
 
     const where = {
       tenantId,
@@ -288,8 +411,9 @@ export class CallsService {
   }
 
   async getCallForReport(id: string, user: AuthUser) {
+    const cleanId = this.requireValidSessionId(id);
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
+      where: { id: cleanId, tenantId: user.tenantId },
       include: {
         customer: true,
         agent: { select: { name: true, email: true } },
@@ -297,9 +421,7 @@ export class CallsService {
     });
     if (!call) throw new NotFoundException('Call session not found');
 
-    if (user.role === 'AGENT' && call.userId && call.userId !== user.userId) {
-      throw new ForbiddenException('Access denied: You are not assigned to this call session');
-    }
+    await this.assertAgentCallAccess(user, call);
 
     const tenant = await this.prisma.tenant.findUnique({
       where: { id: user.tenantId },
@@ -310,8 +432,9 @@ export class CallsService {
   }
 
   async findOne(id: string, user: AuthUser) {
+    const cleanId = this.requireValidSessionId(id);
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
+      where: { id: cleanId, tenantId: user.tenantId },
       include: {
         customer: true,
         agent: { select: { id: true, name: true, email: true } },
@@ -321,24 +444,125 @@ export class CallsService {
 
     if (!call) throw new NotFoundException('Call session not found');
 
-    if (user.role === 'AGENT' && call.userId && call.userId !== user.userId) {
-      throw new ForbiddenException('Access denied: You are not assigned to this call session');
-    }
+    await this.assertAgentCallAccess(user, call);
 
     return call;
   }
 
-  async create(user: AuthUser, dto: CreateCallDto) {
-    const { tenantId } = user;
-    let effectiveCustomerId = dto.customerId;
+  private async validateCallAssociations(
+    user: AuthUser,
+    dto: {
+      customerId?: string;
+      collectionCaseId?: string;
+      livekitRoom?: string;
+      recordingEgressId?: string;
+      recordingUrl?: string;
+    },
+    options?: { requireCustomerForAgent?: boolean; existingSession?: any },
+  ): Promise<string | undefined> {
+    const { tenantId, userId, role } = user;
+    let effectiveCustomerId = dto.customerId?.trim() || undefined;
+    const cleanCaseId = dto.collectionCaseId?.trim() || undefined;
 
-    if (dto.collectionCaseId) {
+    if (dto.customerId !== undefined && !effectiveCustomerId) {
+      throw new BadRequestException('Invalid customerId');
+    }
+    if (dto.collectionCaseId !== undefined && !cleanCaseId) {
+      throw new BadRequestException('Invalid collectionCaseId');
+    }
+    if (dto.recordingUrl !== undefined) {
+      throw new ForbiddenException(
+        'Access denied: recordingUrl cannot be set directly; use validated recording endpoints',
+      );
+    }
+
+    if (dto.livekitRoom !== undefined) {
+      const cleanRoom = dto.livekitRoom.trim();
+      if (!cleanRoom) {
+        throw new BadRequestException('Invalid livekitRoom');
+      }
+      if (!cleanRoom.startsWith('mcf-')) {
+        throw new ForbiddenException(
+          'Access denied: invalid livekitRoom prefix (must use tenant mcf- room)',
+        );
+      }
+      if (!cleanRoom.startsWith(`mcf-${tenantId}-`)) {
+        throw new ForbiddenException('Access denied: livekitRoom belongs to another tenant');
+      }
+      if (typeof this.prisma.callSession?.findFirst === 'function') {
+        const conflictingRoom = await this.prisma.callSession.findFirst({
+          where: { livekitRoom: cleanRoom, tenantId: { not: tenantId } },
+        });
+        if (conflictingRoom) {
+          throw new ForbiddenException('Access denied: livekitRoom belongs to another tenant');
+        }
+        const existingRoomSession = await this.prisma.callSession.findFirst({
+          where: { livekitRoom: cleanRoom, tenantId },
+        });
+        if (
+          existingRoomSession &&
+          existingRoomSession.id !== options?.existingSession?.id
+        ) {
+          throw new ForbiddenException(
+            'Access denied: livekitRoom is already bound to another call session',
+          );
+        }
+      }
+    }
+
+    if (dto.recordingEgressId !== undefined) {
+      const cleanEgress = dto.recordingEgressId.trim();
+      if (!cleanEgress) {
+        throw new BadRequestException('Invalid recordingEgressId');
+      }
+      if (typeof this.prisma.callSession?.findFirst !== 'function') {
+        throw new ForbiddenException(
+          'Access denied: recordingEgressId ownership cannot be verified',
+        );
+      }
+      const conflictingEgress = await this.prisma.callSession.findFirst({
+        where: { recordingEgressId: cleanEgress, tenantId: { not: tenantId } },
+      });
+      if (conflictingEgress) {
+        throw new ForbiddenException('Access denied: recordingEgressId belongs to another tenant');
+      }
+      const ownerSession = await this.prisma.callSession.findFirst({
+        where: { recordingEgressId: cleanEgress, tenantId },
+      });
+      if (!ownerSession) {
+        throw new ForbiddenException(
+          'Access denied: recordingEgressId is not bound to a persisted tenant CallSession',
+        );
+      }
+      if (options?.existingSession && ownerSession.id !== options.existingSession.id) {
+        throw new ForbiddenException(
+          'Access denied: recordingEgressId belongs to another call session',
+        );
+      }
+      if (!options?.existingSession) {
+        throw new ForbiddenException(
+          'Access denied: cannot bind persisted recordingEgressId to a new call session',
+        );
+      }
+    }
+
+    if (cleanCaseId) {
       const colCase = await this.prisma.collectionCase.findFirst({
-        where: { id: dto.collectionCaseId, tenantId },
+        where: { id: cleanCaseId, tenantId },
       });
       if (!colCase) throw new NotFoundException('Collection case not found in tenant');
-      if (dto.customerId && colCase.customerId !== dto.customerId) {
+      if (effectiveCustomerId && colCase.customerId !== effectiveCustomerId) {
         throw new BadRequestException('Collection case does not belong to the specified customer');
+      }
+      if (role === 'AGENT' && colCase.assignedTo !== userId) {
+        throw new ForbiddenException('Access denied: Collection case is not assigned to you');
+      }
+      if (
+        role === 'AGENT' &&
+        colCase.status !== undefined &&
+        !isCollectionCaseActiveStatus(colCase.status)
+      ) {
+        throw new ForbiddenException('Access denied: Collection case is not active');
       }
       effectiveCustomerId = effectiveCustomerId || colCase.customerId;
     }
@@ -350,27 +574,161 @@ export class CallsService {
       if (!customer) throw new NotFoundException('Customer not found in tenant');
     }
 
+    if (role === 'AGENT') {
+      if (options?.requireCustomerForAgent && !effectiveCustomerId) {
+        throw new ForbiddenException(
+          'AGENT users cannot initiate call sessions without an assigned customer',
+        );
+      }
+      if (effectiveCustomerId) {
+        const assigned = await isCustomerAssignedToAgent(
+          this.prisma,
+          tenantId,
+          userId,
+          effectiveCustomerId,
+        );
+        if (!assigned) {
+          throw new ForbiddenException(
+            'Access denied: You are not assigned to this customer',
+          );
+        }
+      }
+    }
+
+    return effectiveCustomerId;
+  }
+
+  async create(user: AuthUser, dto: CreateCallDto) {
+    if (dto.callSessionId !== undefined) {
+      const cleanSessionId = this.requireValidSessionId(dto.callSessionId);
+      return this.update(cleanSessionId, user, dto);
+    }
+
+    const { tenantId } = user;
+    if (dto.livekitRoom !== undefined) {
+      const cleanRoom = dto.livekitRoom.trim();
+      if (!cleanRoom) {
+        throw new BadRequestException('Invalid livekitRoom');
+      }
+      if (!cleanRoom.startsWith(`mcf-${tenantId}-`)) {
+        throw new ForbiddenException(
+          cleanRoom.startsWith('mcf-')
+            ? 'Access denied: livekitRoom belongs to another tenant'
+            : 'Access denied: invalid livekitRoom prefix (must use tenant mcf- room)',
+        );
+      }
+      // Avoid creating a duplicate CallSession if generateToken already opened one for this room and user
+      if (typeof this.prisma.callSession?.findFirst === 'function') {
+        const existingOpenSession = await this.prisma.callSession.findFirst({
+          where: {
+            tenantId,
+            userId: user.userId,
+            livekitRoom: cleanRoom,
+            endedAt: null,
+          },
+        });
+        if (existingOpenSession) {
+          return this.update(existingOpenSession.id, user, dto);
+        }
+      }
+    }
+
+    const effectiveCustomerId = await this.validateCallAssociations(user, dto, {
+      requireCustomerForAgent: true,
+    });
+
     return this.prisma.callSession.create({
       data: {
         customerId: effectiveCustomerId,
-        collectionCaseId: dto.collectionCaseId,
+        collectionCaseId: dto.collectionCaseId?.trim(),
         userId: user.userId,
-        livekitRoom: dto.livekitRoom,
+        livekitRoom: dto.livekitRoom?.trim(),
         duration: dto.duration,
         outcome: dto.outcome,
         transcript: dto.transcript,
         summary: dto.summary,
         stage: dto.stage,
         metadata: dto.metadata,
-        recordingEgressId: dto.recordingEgressId,
-        recordingUrl: dto.recordingUrl,
-        recordingStatus: dto.recordingUrl
-          ? 'AVAILABLE'
-          : dto.recordingEgressId
-            ? 'PROCESSING'
-            : undefined,
         tenantId: user.tenantId,
         endedAt: new Date(),
+      },
+      include: {
+        customer: { select: { id: true, name: true } },
+        agent: { select: { id: true, name: true } },
+      },
+    });
+  }
+
+  async update(id: string, user: AuthUser, dto: UpdateCallDto) {
+    const cleanId = this.requireValidSessionId(id);
+    const { tenantId } = user;
+    const existing = await this.prisma.callSession.findFirst({
+      where: { id: cleanId, tenantId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Call session not found');
+    }
+    await this.assertAgentCallAccess(user, existing);
+
+    if (user.role === 'AGENT') {
+      if (dto.customerId !== undefined) {
+        const nextCustomerId = dto.customerId.trim();
+        if (!nextCustomerId) {
+          throw new BadRequestException('Invalid customerId');
+        }
+        if (nextCustomerId !== (existing.customerId ?? '')) {
+          throw new ForbiddenException(
+            'Access denied: AGENT users cannot reassign customer associations on an existing call session',
+          );
+        }
+      }
+      if (dto.collectionCaseId !== undefined) {
+        const nextCaseId = dto.collectionCaseId.trim();
+        if (!nextCaseId) {
+          throw new BadRequestException('Invalid collectionCaseId');
+        }
+        if (nextCaseId !== (existing.collectionCaseId ?? '')) {
+          throw new ForbiddenException(
+            'Access denied: AGENT users cannot reassign collection case associations on an existing call session',
+          );
+        }
+      }
+    }
+
+    const cleanRoom = dto.livekitRoom?.trim();
+    if (cleanRoom && existing.livekitRoom && existing.livekitRoom !== cleanRoom) {
+      throw new ForbiddenException('Access denied: cannot reassign call session LiveKit room');
+    }
+
+    const effectiveCustomerId = await this.validateCallAssociations(user, dto, {
+      requireCustomerForAgent: false,
+      existingSession: existing,
+    });
+    const nextRecordingEgressId = dto.recordingEgressId?.trim() ?? existing.recordingEgressId;
+    const nextRecordingStatus =
+      existing.recordingStatus === 'AVAILABLE' || existing.recordingStatus === 'RECORDING'
+        ? existing.recordingStatus
+        : nextRecordingEgressId
+          ? 'PROCESSING'
+          : existing.recordingStatus;
+
+    return this.prisma.callSession.update({
+      where: { id: existing.id },
+      data: {
+        ...(effectiveCustomerId !== undefined ? { customerId: effectiveCustomerId } : {}),
+        ...(dto.collectionCaseId !== undefined ? { collectionCaseId: dto.collectionCaseId.trim() } : {}),
+        ...(cleanRoom && !existing.livekitRoom ? { livekitRoom: cleanRoom } : {}),
+        ...(dto.duration !== undefined ? { duration: dto.duration } : {}),
+        ...(dto.outcome !== undefined ? { outcome: dto.outcome } : {}),
+        ...(dto.transcript !== undefined ? { transcript: dto.transcript } : {}),
+        ...(dto.summary !== undefined ? { summary: dto.summary } : {}),
+        ...(dto.stage !== undefined ? { stage: dto.stage } : {}),
+        ...(dto.metadata !== undefined ? { metadata: dto.metadata } : {}),
+        ...(dto.recordingEgressId !== undefined
+          ? { recordingEgressId: dto.recordingEgressId.trim() }
+          : {}),
+        ...(nextRecordingStatus !== undefined ? { recordingStatus: nextRecordingStatus } : {}),
+        endedAt: existing.endedAt ?? new Date(),
       },
       include: {
         customer: { select: { id: true, name: true } },
@@ -393,21 +751,20 @@ export class CallsService {
    * Resolve recording file on disk if exists
    */
   async getRecordingFilePath(id: string, user: AuthUser) {
+    const cleanId = this.requireValidSessionId(id);
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
+      where: { id: cleanId, tenantId: user.tenantId },
       include: { customer: { select: { name: true } } },
     });
     if (!call) throw new NotFoundException('Call session not found');
 
-    if (user.role === 'AGENT' && call.userId && call.userId !== user.userId) {
-      throw new ForbiddenException('Access denied: You are not authorized to access this call recording');
-    }
+    await this.assertAgentCallAccess(user, call);
 
     const tenantDir = this.getUploadsDir(user.tenantId);
     if (!fs.existsSync(tenantDir)) return null;
 
     const files = await fs.promises.readdir(tenantDir);
-    const targetFile = files.find((f) => f.startsWith(`${id}.`));
+    const targetFile = files.find((f) => f.startsWith(`${cleanId}.`));
     if (!targetFile) return null;
 
     const filePath = path.join(tenantDir, targetFile);
@@ -430,14 +787,13 @@ export class CallsService {
    * Save uploaded audio recording buffer to disk and mark CallSession as AVAILABLE
    */
   async saveRecording(id: string, user: AuthUser, buffer: Buffer, mimeType: string = 'audio/webm', duration?: number) {
+    const cleanId = this.requireValidSessionId(id);
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
+      where: { id: cleanId, tenantId: user.tenantId },
     });
     if (!call) throw new NotFoundException('Call session not found');
 
-    if (user.role === 'AGENT' && call.userId && call.userId !== user.userId) {
-      throw new ForbiddenException('Access denied: You are not authorized to upload recordings for this call session');
-    }
+    await this.assertAgentCallAccess(user, call);
 
     if (!buffer || buffer.length === 0) {
       throw new BadRequestException('Invalid audio upload: recording buffer cannot be empty');
@@ -451,11 +807,11 @@ export class CallsService {
     else if (mimeType.includes('mp3') || mimeType.includes('mpeg')) ext = '.mp3';
     else if (mimeType.includes('wav')) ext = '.wav';
 
-    const filePath = path.join(tenantDir, `${id}${ext}`);
+    const filePath = path.join(tenantDir, `${cleanId}${ext}`);
     await fs.promises.writeFile(filePath, buffer);
 
-    const streamUrl = `/api/calls/${id}/recording/stream`;
-    const downloadUrl = `/api/calls/${id}/recording/download`;
+    const streamUrl = `/api/calls/${cleanId}/recording/stream`;
+    const downloadUrl = `/api/calls/${cleanId}/recording/download`;
 
     // Persist recording metadata in CallSession
     const existingMeta = (call.metadata as Record<string, any>) || {};
@@ -465,13 +821,13 @@ export class CallsService {
         mimeType,
         size: buffer.length,
         duration: duration || call.duration || 0,
-        storagePath: `${user.tenantId}/${id}${ext}`,
+        storagePath: `${user.tenantId}/${cleanId}${ext}`,
         uploadedAt: new Date().toISOString(),
       },
     };
 
     await this.prisma.callSession.update({
-      where: { id },
+      where: { id: cleanId },
       data: {
         recordingUrl: streamUrl,
         recordingStatus: 'AVAILABLE',
@@ -500,13 +856,14 @@ export class CallsService {
    * then LiveKit egress, and persists the output URL once the recording finishes.
    */
   async resolveRecording(id: string, user: AuthUser) {
-    const local = await this.getRecordingFilePath(id, user);
+    const cleanId = this.requireValidSessionId(id);
+    const local = await this.getRecordingFilePath(cleanId, user);
     if (local) {
-      const streamUrl = `/api/calls/${id}/recording/stream`;
-      const downloadUrl = `/api/calls/${id}/recording/download`;
+      const streamUrl = `/api/calls/${cleanId}/recording/stream`;
+      const downloadUrl = `/api/calls/${cleanId}/recording/download`;
       if (local.call.recordingStatus !== 'AVAILABLE') {
         await this.prisma.callSession.update({
-          where: { id },
+          where: { id: cleanId },
           data: { recordingStatus: 'AVAILABLE', recordingUrl: streamUrl },
         });
       }
@@ -519,10 +876,18 @@ export class CallsService {
     }
 
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
-      select: { id: true, recordingUrl: true, recordingStatus: true, recordingEgressId: true },
+      where: { id: cleanId, tenantId: user.tenantId },
+      select: {
+        id: true,
+        customerId: true,
+        userId: true,
+        recordingUrl: true,
+        recordingStatus: true,
+        recordingEgressId: true,
+      },
     });
     if (!call) throw new NotFoundException('Call session not found');
+    await this.assertAgentCallAccess(user, call);
 
     if (call.recordingStatus === 'AVAILABLE' && call.recordingUrl) {
       if (call.recordingUrl.includes('/recording/stream')) {
@@ -532,12 +897,21 @@ export class CallsService {
       return {
         status: 'AVAILABLE' as const,
         url: call.recordingUrl,
-        streamUrl: `/api/calls/${id}/recording/stream`,
-        downloadUrl: `/api/calls/${id}/recording/download`,
+        streamUrl: `/api/calls/${cleanId}/recording/stream`,
+        downloadUrl: `/api/calls/${cleanId}/recording/download`,
       };
     }
     if (!call.recordingEgressId) {
       return { status: 'NONE' as const };
+    }
+
+    if (typeof this.prisma.callSession?.findFirst === 'function') {
+      const conflictingEgress = await this.prisma.callSession.findFirst({
+        where: { recordingEgressId: call.recordingEgressId, tenantId: { not: user.tenantId } },
+      });
+      if (conflictingEgress) {
+        throw new ForbiddenException('Access denied: recordingEgressId belongs to another tenant');
+      }
     }
 
     const result = await this.recorder.getRecording(call.recordingEgressId);
@@ -587,6 +961,25 @@ export class CallsService {
       }
       if (colCase.customerId !== customer.id) {
         throw new BadRequestException('Collection case does not belong to the target customer');
+      }
+      if (user.role === 'AGENT' && colCase.assignedTo !== userId) {
+        throw new ForbiddenException('Access denied: Collection case is not assigned to you');
+      }
+      if (
+        user.role === 'AGENT' &&
+        colCase.status !== undefined &&
+        !isCollectionCaseActiveStatus(colCase.status)
+      ) {
+        throw new ForbiddenException('Access denied: Collection case is not active');
+      }
+    }
+
+    if (user.role === 'AGENT') {
+      const assigned = await isCustomerAssignedToAgent(this.prisma, tenantId, userId, customer.id);
+      if (!assigned) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to this customer for outbound calls',
+        );
       }
     }
 
@@ -929,8 +1322,9 @@ export class CallsService {
    * Update outcome and notes for a call session (preserves audit trail in metadata.outcomeAudit)
    */
   async updateOutcome(id: string, user: AuthUser, dto: UpdateCallOutcomeDto) {
+    const cleanId = this.requireValidSessionId(id);
     const call = await this.prisma.callSession.findFirst({
-      where: { id, tenantId: user.tenantId },
+      where: { id: cleanId, tenantId: user.tenantId },
       include: {
         customer: { select: { id: true, name: true, phone: true } },
         agent: { select: { id: true, name: true, email: true } },
@@ -938,9 +1332,7 @@ export class CallsService {
     });
     if (!call) throw new NotFoundException('Call session not found');
 
-    if (user.role === 'AGENT' && call.userId && call.userId !== user.userId) {
-      throw new ForbiddenException('Access denied: You are not authorized to update this call session');
-    }
+    await this.assertAgentCallAccess(user, call);
 
     // Safety rule: Prevent manual override to PROMISE_TO_PAY without explicit note or confirmed commitment
     if (dto.outcome === 'PROMISE_TO_PAY') {
@@ -974,7 +1366,7 @@ export class CallsService {
     };
 
     const updated = await this.prisma.callSession.update({
-      where: { id },
+      where: { id: cleanId },
       data: {
         outcome: dto.outcome,
         metadata: updatedMeta,
@@ -991,7 +1383,7 @@ export class CallsService {
         userId: user.userId,
         action: 'call.outcome_updated',
         entityType: 'CallSession',
-        entityId: id,
+        entityId: cleanId,
         metadata: {
           previousOutcome: call.outcome,
           newOutcome: dto.outcome,

@@ -5,7 +5,7 @@ import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { ProposalStatus, ActionRisk, InvoiceStatus } from '@prisma/client';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 
 describe('IntelligenceService', () => {
   let service: IntelligenceService;
@@ -44,6 +44,7 @@ describe('IntelligenceService', () => {
       },
       followUpTask: {
         create: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
       },
       paymentPromise: {
         create: vi.fn(),
@@ -612,6 +613,121 @@ describe('IntelligenceService', () => {
           confirmed: true,
         }),
       ).rejects.toThrow('Collection case does not belong to the specified customer');
+    });
+  });
+
+  describe('C-1 Follow-up: AGENT Assignment Enforcement in Customer Intelligence Tools', () => {
+    const agentUser: AuthUser = {
+      userId: 'agent_intel_1',
+      tenantId: 'tenant_1',
+      role: 'AGENT',
+    };
+
+    it('allows AGENT get_customer_summary for an assigned customer and denies unassigned customer before reading calls', async () => {
+      let assigned = [{ id: 'case_a1', customerId: 'cust_assigned', tenantId: 'tenant_1', assignedTo: 'agent_intel_1' }];
+      mockPrisma.collectionCase.findMany.mockImplementation(async ({ where }: any) => {
+        if (where?.assignedTo === 'agent_intel_1') return assigned;
+        return [];
+      });
+      mockPrisma.followUpTask.findMany.mockResolvedValue([]);
+      mockPrisma.customer.findFirst.mockResolvedValue({
+        id: 'cust_assigned',
+        name: 'Assigned Corp',
+        email: 'a@corp.in',
+        phone: '+919876543210',
+        company: 'Assigned Corp',
+        outstandingBalance: 12000,
+        currency: 'INR',
+      });
+      mockPrisma.callSession.findMany.mockResolvedValue([{ id: 'sess_1', outcome: 'OTHER' }]);
+      mockPrisma.paymentPromise.findMany.mockResolvedValue([]);
+      mockPrisma.notification.findMany.mockResolvedValue([]);
+
+      const okRes = await service.executeTool(agentUser, {
+        toolName: 'get_customer_summary',
+        parameters: { customerId: 'cust_assigned' },
+      });
+      expect(okRes.status).toBe('SUCCESS');
+      expect(okRes.result.recentCalls).toHaveLength(1);
+
+      vi.clearAllMocks();
+
+      // Unassigned customer must fail BEFORE querying callSession / customer / promises / notifications
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'get_customer_summary',
+          parameters: { customerId: 'cust_unassigned' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.callSession.findMany).not.toHaveBeenCalled();
+
+      // Assignment revocation immediately revokes access
+      assigned = [];
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'get_customer_summary',
+          parameters: { customerId: 'cust_assigned' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.callSession.findMany).not.toHaveBeenCalled();
+    });
+
+    it('blocks AGENT assignment bypasses across customer-specific intelligence tools and chat without side effects', async () => {
+      mockPrisma.collectionCase.findMany.mockResolvedValue([]);
+      mockPrisma.followUpTask.findMany.mockResolvedValue([]);
+      mockPrisma.customer.findFirst.mockResolvedValue({
+        id: 'cust_unassigned',
+        name: 'Secret Co',
+        outstandingBalance: 50000,
+        invoices: [],
+      });
+
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'get_customer_balance',
+          parameters: { customerId: 'cust_unassigned' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'get_overdue_invoices',
+          parameters: { customerId: 'cust_unassigned' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'record_payment_promise',
+          parameters: {
+            customerId: 'cust_unassigned',
+            invoiceId: 'inv_1',
+            promisedAmount: 1000,
+            promisedDate: '2026-12-10T00:00:00Z',
+          },
+          confirmed: false,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.executeTool(agentUser, {
+          toolName: 'record_cease_contact',
+          parameters: { customerId: 'cust_unassigned', reason: 'DND' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.chat(agentUser, {
+          message: 'Show summary for this customer',
+          customerId: 'cust_unassigned',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(mockPrisma.actionProposal.create).not.toHaveBeenCalled();
+      expect(mockPrisma.customer.update).not.toHaveBeenCalled();
+      expect(mockPrisma.paymentPromise.create).not.toHaveBeenCalled();
+      expect(mockPrisma.callSession.findMany).not.toHaveBeenCalled();
+      expect(mockNotifications.dispatch).not.toHaveBeenCalled();
     });
   });
 });

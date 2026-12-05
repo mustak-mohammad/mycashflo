@@ -225,11 +225,13 @@ export interface CallSession {
 export interface VoiceSessionToken {
   token: string
   roomName: string
+  callSessionId?: string
   url: string
   identity: string
   name: string
   isMock: boolean
   expiresIn: number
+  role?: 'AGENT' | 'CUSTOMER' | 'OBSERVER'
 }
 
 
