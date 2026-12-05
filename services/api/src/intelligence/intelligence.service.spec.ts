@@ -5,7 +5,7 @@ import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { ProposalStatus, ActionRisk, InvoiceStatus } from '@prisma/client';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 
 describe('IntelligenceService', () => {
   let service: IntelligenceService;
@@ -61,6 +61,7 @@ describe('IntelligenceService', () => {
         findFirst: vi.fn(),
         findMany: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
     };
 
@@ -170,35 +171,24 @@ describe('IntelligenceService', () => {
       expect(mockPrisma.paymentPromise.create).not.toHaveBeenCalled();
     });
 
-    it('executes consequential action when confirmed=true', async () => {
-      mockPrisma.customer.findFirst.mockResolvedValue({ id: 'cust_1', name: 'Raj Enterprises' });
-      mockPrisma.invoice.findFirst.mockResolvedValue({ id: 'inv_1', number: 'INV-2024-001' });
-      mockPrisma.paymentPromise.create.mockResolvedValue({
-        id: 'promise_1',
-        invoiceId: 'inv_1',
-        promisedAmount: 50000,
-        promisedDate: new Date('2026-10-25'),
-      });
-      mockPrisma.followUpTask.create.mockResolvedValue({ id: 'task_1' });
+    it('rejects consequential action when confirmed=true without valid server-side approval and causes zero side effects', async () => {
+      await expect(
+        service.executeTool(mockUser, {
+          toolName: 'record_payment_promise',
+          parameters: {
+            customerId: 'cust_1',
+            invoiceId: 'inv_1',
+            promisedAmount: 50000,
+            promisedDate: '2026-10-25T00:00:00Z',
+          },
+          confirmed: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
 
-      const response = await service.executeTool(mockUser, {
-        toolName: 'record_payment_promise',
-        parameters: {
-          customerId: 'cust_1',
-          invoiceId: 'inv_1',
-          promisedAmount: 50000,
-          promisedDate: '2026-10-25T00:00:00Z',
-        },
-        confirmed: true,
-      });
-
-      expect(response.status).toBe('SUCCESS');
-      expect(mockPrisma.paymentPromise.create).toHaveBeenCalled();
-      expect(mockPrisma.followUpTask.create).toHaveBeenCalled();
-      expect(mockNotifications.dispatch).toHaveBeenCalledWith(
-        mockUser,
-        expect.objectContaining({ template: 'PTP_CONFIRMATION' }),
-      );
+      expect(mockPrisma.actionProposal.create).not.toHaveBeenCalled();
+      expect(mockPrisma.paymentPromise.create).not.toHaveBeenCalled();
+      expect(mockPrisma.followUpTask.create).not.toHaveBeenCalled();
+      expect(mockNotifications.dispatch).not.toHaveBeenCalled();
     });
   });
 
@@ -207,6 +197,7 @@ describe('IntelligenceService', () => {
       mockPrisma.actionProposal.findFirst.mockResolvedValue({
         id: 'prop_123',
         tenantId: 'tenant_1',
+        proposedBy: 'agent_proposer_1',
         toolName: 'record_payment_promise',
         parameters: {
           customerId: 'cust_1',
@@ -221,14 +212,17 @@ describe('IntelligenceService', () => {
       mockPrisma.invoice.findFirst.mockResolvedValue({ id: 'inv_1', number: 'INV-2024-001' });
       mockPrisma.paymentPromise.create.mockResolvedValue({ id: 'promise_1' });
       mockPrisma.followUpTask.create.mockResolvedValue({ id: 'task_1' });
-      mockPrisma.actionProposal.update.mockResolvedValue({
-        id: 'prop_123',
-        status: ProposalStatus.EXECUTED,
-      });
 
       const res = await service.approveProposal('prop_123', mockUser);
       expect(res.proposal.status).toBe(ProposalStatus.EXECUTED);
       expect(mockPrisma.paymentPromise.create).toHaveBeenCalled();
+      expect(mockNotifications.dispatch).toHaveBeenCalledWith(
+        mockUser,
+        expect.objectContaining({
+          template: 'PTP_CONFIRMATION',
+          payload: expect.objectContaining({ idempotencyKey: expect.stringMatching(/^ai_ptp_[a-f0-9]{40}$/) }),
+        }),
+      );
       expect(mockAuditLogs.log).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'ai.action_approved_and_executed' }),
       );
@@ -318,16 +312,21 @@ describe('IntelligenceService', () => {
         notes: '[DND:NO_CONTACT - Recorded on 2026-10-19]\nPrevious notes',
       });
 
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_dnd_rem_1',
+        tenantId: 'tenant_1',
+        proposedBy: 'manager_1',
+        toolName: 'dispatch_reminder',
+        parameters: {
+          customerId: 'cust_1',
+          channel: 'WHATSAPP',
+          template: 'PAYMENT_REMINDER_OVERDUE',
+        },
+        status: ProposalStatus.PENDING,
+      });
+
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'dispatch_reminder',
-          parameters: {
-            customerId: 'cust_1',
-            channel: 'WHATSAPP',
-            template: 'PAYMENT_REMINDER_OVERDUE',
-          },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_dnd_rem_1', mockUser),
       ).rejects.toThrow('Outreach suppressed: Customer has an active Do-Not-Contact (cease-contact) preference');
 
       expect(mockNotifications.dispatch).not.toHaveBeenCalled();
@@ -360,7 +359,15 @@ describe('IntelligenceService', () => {
       );
     });
 
-    it('creates customer in tenant and audit logs when confirmed is true', async () => {
+    it('creates customer in tenant and audit logs only through approved proposal execution', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_cust_approve_1',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'create_customer',
+        parameters: { name: 'Acme Traders', phone: '+91 99887 76655', email: 'acme@traders.in' },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue(null); // No duplicate
       mockPrisma.customer.create.mockResolvedValue({
         id: 'cust_new_1',
@@ -372,14 +379,10 @@ describe('IntelligenceService', () => {
         status: 'ACTIVE',
       });
 
-      const response = await service.executeTool(mockUser, {
-        toolName: 'create_customer',
-        parameters: { name: 'Acme Traders', phone: '+91 99887 76655', email: 'acme@traders.in' },
-        confirmed: true,
-      });
+      const response = await service.approveProposal('prop_cust_approve_1', mockUser);
 
-      expect(response.status).toBe('SUCCESS');
-      expect(response.result.customer.id).toBe('cust_new_1');
+      expect(response.execution.status).toBe('SUCCESS');
+      expect(response.execution.result.customer.id).toBe('cust_new_1');
       expect(mockPrisma.customer.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
@@ -395,18 +398,22 @@ describe('IntelligenceService', () => {
       );
     });
 
-    it('rejects creation when duplicate phone or email exists within tenant', async () => {
+    it('rejects creation when duplicate phone or email exists within tenant during approved execution', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_cust_dup_1',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'create_customer',
+        parameters: { name: 'Acme Traders', phone: '+91 99887 76655' },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue({
         id: 'cust_existing',
         phone: '+91 99887 76655',
       });
 
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'create_customer',
-          parameters: { name: 'Acme Traders', phone: '+91 99887 76655' },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_cust_dup_1', mockUser),
       ).rejects.toThrow(/already exists in this tenant/);
       expect(mockPrisma.customer.create).not.toHaveBeenCalled();
     });
@@ -506,6 +513,19 @@ describe('IntelligenceService', () => {
     });
 
     it('rejects recording Promise-to-Pay for a CANCELLED invoice', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_canc_ptp',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'record_payment_promise',
+        parameters: {
+          customerId: 'cust_1',
+          invoiceId: 'inv_canc',
+          promisedAmount: 5000,
+          promisedDate: '2026-12-01',
+        },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue({ id: 'cust_1', name: 'Raj Enterprises' });
       mockPrisma.invoice.findFirst.mockResolvedValue({
         id: 'inv_canc',
@@ -514,20 +534,23 @@ describe('IntelligenceService', () => {
       });
 
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'record_payment_promise',
-          parameters: {
-            customerId: 'cust_1',
-            invoiceId: 'inv_canc',
-            promisedAmount: 5000,
-            promisedDate: '2026-12-01',
-          },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_canc_ptp', mockUser),
       ).rejects.toThrow(BadRequestException);
     });
 
     it('rejects disputing a CANCELLED invoice', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_canc_disp',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'dispute_invoice',
+        parameters: {
+          customerId: 'cust_1',
+          invoiceId: 'inv_canc',
+          reason: 'Billing calculation dispute',
+        },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue({ id: 'cust_1', name: 'Raj Enterprises' });
       mockPrisma.invoice.findFirst.mockResolvedValue({
         id: 'inv_canc',
@@ -536,19 +559,24 @@ describe('IntelligenceService', () => {
       });
 
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'dispute_invoice',
-          parameters: {
-            customerId: 'cust_1',
-            invoiceId: 'inv_canc',
-            reason: 'Billing calculation dispute',
-          },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_canc_disp', mockUser),
       ).rejects.toThrow(BadRequestException);
     });
 
     it('rejects recording Promise-to-Pay when invoice belongs to another customer', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_cross_ptp',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'record_payment_promise',
+        parameters: {
+          customerId: 'cust_attacker',
+          invoiceId: 'inv_victim',
+          promisedAmount: 50000,
+          promisedDate: '2026-10-25T00:00:00Z',
+        },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue({ id: 'cust_attacker', name: 'Attacker' });
       mockPrisma.invoice.findFirst.mockResolvedValue({
         id: 'inv_victim',
@@ -558,20 +586,23 @@ describe('IntelligenceService', () => {
       });
 
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'record_payment_promise',
-          parameters: {
-            customerId: 'cust_attacker',
-            invoiceId: 'inv_victim',
-            promisedAmount: 50000,
-            promisedDate: '2026-10-25T00:00:00Z',
-          },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_cross_ptp', mockUser),
       ).rejects.toThrow('Referenced invoice does not belong to the specified customer');
     });
 
     it('rejects disputing invoice when invoice belongs to another customer', async () => {
+      mockPrisma.actionProposal.findFirst.mockResolvedValue({
+        id: 'prop_cross_disp',
+        tenantId: mockUser.tenantId,
+        proposedBy: 'manager_1',
+        toolName: 'dispute_invoice',
+        parameters: {
+          customerId: 'cust_attacker',
+          invoiceId: 'inv_victim',
+          reason: 'Invalid charges',
+        },
+        status: ProposalStatus.PENDING,
+      });
       mockPrisma.customer.findFirst.mockResolvedValue({ id: 'cust_attacker', name: 'Attacker' });
       mockPrisma.invoice.findFirst.mockResolvedValue({
         id: 'inv_victim',
@@ -581,15 +612,7 @@ describe('IntelligenceService', () => {
       });
 
       await expect(
-        service.executeTool(mockUser, {
-          toolName: 'dispute_invoice',
-          parameters: {
-            customerId: 'cust_attacker',
-            invoiceId: 'inv_victim',
-            reason: 'Invalid charges',
-          },
-          confirmed: true,
-        }),
+        service.approveProposal('prop_cross_disp', mockUser),
       ).rejects.toThrow('Referenced invoice does not belong to the specified customer');
     });
 

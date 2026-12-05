@@ -9,6 +9,7 @@ import {
   IntelligenceService,
   ExecuteToolDto,
   RejectProposalDto,
+  ReconcileProposalDto,
   IntelligenceChatDto,
 } from './intelligence.service.js';
 import { UserRole } from '@prisma/client';
@@ -35,12 +36,14 @@ export class IntelligenceController {
   }
 
   @Get('actions/pending')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'List pending consequential AI action proposals awaiting human approval' })
   async getPendingProposals(@CurrentUser() user: AuthUser) {
     return this.intelligenceService.getPendingProposals(user);
   }
 
   @Get('actions')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'List all action proposals (history)' })
   async getAllProposals(@CurrentUser() user: AuthUser) {
     return this.intelligenceService.getAllProposals(user);
@@ -64,6 +67,26 @@ export class IntelligenceController {
     @Body() dto: RejectProposalDto,
   ) {
     return this.intelligenceService.rejectProposal(id, user, dto);
+  }
+
+  @Post('actions/:id/reconcile')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Reconcile an UNCERTAIN or stale-EXECUTING AI action proposal after operator verification' })
+  async reconcileProposal(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: ReconcileProposalDto,
+  ) {
+    return this.intelligenceService.reconcileProposal(id, user, dto);
+  }
+
+  @Post('actions/recover-stale')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Detect stale EXECUTING proposals with expired leases and transition them to UNCERTAIN' })
+  async recoverStaleProposals(@CurrentUser() user: AuthUser) {
+    return this.intelligenceService.recoverStaleExecutingProposalsForUser(user);
   }
 
   @Post('chat')

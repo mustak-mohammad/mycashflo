@@ -178,7 +178,7 @@ export interface AuditLog {
 }
 
 export type ActionRisk = 'LOW' | 'MEDIUM' | 'HIGH'
-export type ProposalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXECUTED'
+export type ProposalStatus = 'PENDING' | 'APPROVED' | 'EXECUTING' | 'EXECUTED' | 'FAILED' | 'UNCERTAIN' | 'REJECTED'
 
 export interface ActionProposal {
   id: string
@@ -192,6 +192,13 @@ export interface ActionProposal {
   result?: any
   expiresAt?: string
   executedAt?: string
+  executingStartedAt?: string
+  leaseExpiresAt?: string
+  claimedBy?: string
+  reconciledBy?: string
+  reconciledAt?: string
+  reconciliationDecision?: string
+  reconciliationNotes?: string
   proposedBy: string
   reviewedBy?: string
   tenantId: string

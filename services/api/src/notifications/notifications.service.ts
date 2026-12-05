@@ -1,9 +1,27 @@
-import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  ConflictException,
+  ServiceUnavailableException,
+  Optional,
+} from '@nestjs/common';
+import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { IntegrationsService } from '../integrations/integrations.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
-import { NotificationChannel, NotifStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
+import {
+  NotificationChannel,
+  NotifStatus,
+  OutboxJobStatus,
+  OutboxJobType,
+  PaymentMethod,
+  PaymentStatus,
+} from '@prisma/client';
+import type { ProviderOutcomeClass } from '../integrations/interfaces/email-provider.interface.js';
 import { IsOptional, IsEnum, IsString, IsObject, IsNumber } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -75,6 +93,30 @@ export interface RenderedTemplate {
   html?: string;
   recipient: string;
 }
+
+export class AmbiguousNotificationOutcomeException extends ConflictException {
+  public readonly outcomeClass = 'UNCERTAIN' as const;
+  public readonly outboxId?: string;
+  public readonly providerMessageId?: string | null;
+  public readonly notification?: any;
+
+  constructor(
+    message: string,
+    details?: { outboxId?: string; providerMessageId?: string | null; notification?: any },
+  ) {
+    super({
+      message,
+      outcomeClass: 'UNCERTAIN',
+      outboxId: details?.outboxId,
+      providerMessageId: details?.providerMessageId ?? null,
+    });
+    this.outboxId = details?.outboxId;
+    this.providerMessageId = details?.providerMessageId ?? null;
+    this.notification = details?.notification;
+  }
+}
+
+const OUTBOX_DISPATCH_LEASE_MS = 60_000;
 
 @Injectable()
 export class NotificationsService {
@@ -661,14 +703,29 @@ export class NotificationsService {
     }
 
     // 3. Idempotency & Duplicate-Send Protection
-    // A) Explicit Idempotency Key check
-    if (dto.payload?.idempotencyKey) {
+    const hasOutboxModel = Boolean((this.prisma as any)?.notificationOutbox);
+    if (!hasOutboxModel && process.env.NODE_ENV === 'production') {
+      throw new ServiceUnavailableException(
+        'NotificationOutbox persistence is required for notification dispatch',
+      );
+    }
+
+    const explicitIdempotencyKey =
+      typeof dto.payload?.idempotencyKey === 'string' && dto.payload.idempotencyKey.trim()
+        ? dto.payload.idempotencyKey.trim()
+        : undefined;
+    const effectiveIdempotencyKey =
+      explicitIdempotencyKey ||
+      `direct:${tenantId}:${customer.id}:${dto.channel}:${dto.template}:${crypto.randomUUID()}`;
+
+    // A) Legacy pre-send idempotency lookup when running against stripped-down unit mocks without outbox
+    if (!hasOutboxModel && explicitIdempotencyKey) {
       const existingByIdemp = await this.prisma.notification.findFirst({
         where: {
           tenantId,
           customerId: customer.id,
           channel: dto.channel,
-          payload: { path: ['idempotencyKey'], equals: dto.payload.idempotencyKey },
+          payload: { path: ['idempotencyKey'], equals: explicitIdempotencyKey },
         },
       });
       if (existingByIdemp) {
@@ -777,8 +834,9 @@ export class NotificationsService {
       },
     );
 
-    const fullPayload = {
+    const fullPayload: Record<string, any> = {
       ...(dto.payload ?? {}),
+      idempotencyKey: dto.payload?.idempotencyKey ?? effectiveIdempotencyKey,
       customerName: customer.name,
       companyName: tenant?.name ?? 'myCashflo',
       companyContactNumber,
@@ -793,119 +851,338 @@ export class NotificationsService {
       failReason,
     };
 
-    // 7. If valid recipient, dispatch via channel adapter
-    let sentAt: Date | null = null;
-    if (status !== NotifStatus.FAILED) {
-      sentAt = new Date();
+    // 6b. Durable Pre-Send Outbox Intent Persistence & Concurrent Worker Lease Acquisition
+    let outboxLease: { jobId: string; leaseToken: string } | null = null;
+    if (hasOutboxModel) {
+      const preSendFailed = status === NotifStatus.FAILED;
+      const leaseRes = await this.acquireOutboxDispatchLease({
+        tenantId,
+        userId,
+        customer,
+        dto,
+        invoiceId: resolvedInvoice?.id ?? dto.payload?.invoiceId ?? null,
+        idempotencyKey: effectiveIdempotencyKey,
+        payload: fullPayload,
+        preSendFailed,
+        failReason,
+      });
 
-      if (dto.channel === NotificationChannel.EMAIL && this.integrations?.email) {
-        const emailConfig = await this.integrations.getRawConfig(tenantId, 'RESEND');
-        const sendResult = await this.integrations.email.send(
-          {
-            to: rendered.recipient,
-            recipientName: customer.name,
-            subject: rendered.subject ?? 'Notice from myCashflo',
-            text: rendered.message,
-            html: rendered.html,
-            invoiceNumber: verifiedInvoiceNumber,
-            idempotencyKey: dto.payload?.idempotencyKey,
-            isTest: dto.payload?.isTest === true,
-            testScope: dto.payload?.testScope,
-          },
-          emailConfig,
-        );
-
-        (fullPayload as any).providerMessageId = sendResult.messageId;
-        (fullPayload as any).isSimulated = sendResult.isSimulated;
-        (fullPayload as any).provider = sendResult.provider;
-
-        if (sendResult.status === 'FAILED') {
-          status = NotifStatus.FAILED;
-          sentAt = null;
-          failReason = sendResult.error || 'Provider rejected email delivery';
-          (fullPayload as any).failReason = failReason;
-        } else {
-          status = sendResult.status as NotifStatus;
-        }
-      } else if (dto.channel === NotificationChannel.WHATSAPP && this.integrations?.whatsapp) {
-        const waConfig = await this.integrations.getRawConfig(tenantId, 'WHATSAPP_CLOUD');
-        const sendResult = await this.integrations.whatsapp.send(
-          {
-            to: rendered.recipient,
-            recipientName: customer.name,
-            template: dto.template,
-            message: rendered.message,
-            payload: fullPayload,
-          },
-          waConfig,
-        );
-        (fullPayload as any).providerMessageId = sendResult.messageId;
-        (fullPayload as any).isSimulated = sendResult.isSimulated;
-        (fullPayload as any).provider = 'WHATSAPP_CLOUD';
-        if (sendResult.status === 'FAILED') {
-          status = NotifStatus.FAILED;
-          sentAt = null;
-          failReason = sendResult.error || 'WhatsApp provider rejected delivery';
-          (fullPayload as any).failReason = failReason;
-        } else {
-          status = sendResult.status as NotifStatus;
-        }
-      } else if (dto.channel === NotificationChannel.SMS && this.integrations?.sms) {
-        const smsConfig = await this.integrations.getRawConfig(tenantId, 'SMS_GATEWAY');
-        const sendResult = await this.integrations.sms.send(
-          {
-            to: rendered.recipient,
-            recipientName: customer.name,
-            template: dto.template,
-            message: rendered.message,
-            payload: fullPayload,
-          },
-          smsConfig,
-        );
-        (fullPayload as any).providerMessageId = sendResult.messageId;
-        (fullPayload as any).isSimulated = sendResult.isSimulated;
-        (fullPayload as any).provider = sendResult.provider;
-        if (sendResult.status === 'FAILED') {
-          status = NotifStatus.FAILED;
-          sentAt = null;
-          failReason = sendResult.error || 'SMS provider rejected delivery';
-          (fullPayload as any).failReason = failReason;
-        } else {
-          status = sendResult.status as NotifStatus;
-        }
-      } else {
-        // Channel unsupported or adapter not found
-        (fullPayload as any).isSimulated = true;
-        (fullPayload as any).provider = 'NONE';
-        status = NotifStatus.FAILED;
-        sentAt = null;
-        failReason = `Channel ${dto.channel} is not configured or unsupported`;
-        (fullPayload as any).failReason = failReason;
+      if (leaseRes.shortCircuitResult) {
+        return leaseRes.shortCircuitResult;
       }
+
+      if (preSendFailed) {
+        fullPayload.outcomeClass = 'CONFIRMED_NOT_SENT';
+        fullPayload.outboxId = leaseRes.jobId;
+        const notification = await this.prisma.notification.create({
+          data: {
+            customerId: customer.id,
+            channel: dto.channel,
+            template: dto.template,
+            payload: fullPayload,
+            status: NotifStatus.FAILED,
+            sentAt: null,
+            failReason,
+            tenantId,
+          },
+          include: {
+            customer: { select: { id: true, name: true, phone: true, email: true } },
+          },
+        });
+        await (this.prisma as any).notificationOutbox.updateMany({
+          where: { id: leaseRes.jobId, tenantId },
+          data: { notificationId: notification.id },
+        });
+        await this.auditLogs.log({
+          tenantId,
+          userId,
+          action: 'notification.dispatched',
+          entityType: 'Notification',
+          entityId: notification.id,
+          metadata: {
+            channel: dto.channel,
+            template: dto.template,
+            customerId: customer.id,
+            status: NotifStatus.FAILED,
+            outcomeClass: 'CONFIRMED_NOT_SENT',
+            failReason,
+            outboxId: leaseRes.jobId,
+          },
+        });
+        return Object.assign(notification, {
+          outcomeClass: 'CONFIRMED_NOT_SENT' as ProviderOutcomeClass,
+          outboxId: leaseRes.jobId,
+        });
+      }
+
+      outboxLease = { jobId: leaseRes.jobId, leaseToken: leaseRes.leaseToken! };
+      fullPayload.outboxId = outboxLease.jobId;
     }
 
-    // 8. Persist notification in database
-    const notification = await this.prisma.notification.create({
-      data: {
-        customerId: customer.id,
-        channel: dto.channel,
-        template: dto.template,
-        payload: fullPayload,
-        status,
-        sentAt,
-        failReason,
-        tenantId,
-      },
-      include: {
-        customer: { select: { id: true, name: true, phone: true, email: true } },
-      },
-    });
+    // 7. If valid recipient, dispatch via channel adapter while holding exclusive DISPATCHING lease
+    let sentAt: Date | null = null;
+    let outcomeClass: ProviderOutcomeClass =
+      status === NotifStatus.FAILED ? 'CONFIRMED_NOT_SENT' : 'SENT';
 
-    // 9. Record audit log
+    if (status !== NotifStatus.FAILED) {
+      sentAt = new Date();
+      let sendResult: any;
+
+      try {
+        if (dto.channel === NotificationChannel.EMAIL && this.integrations?.email) {
+          const emailConfig = await this.integrations.getRawConfig(tenantId, 'RESEND');
+          sendResult = await this.integrations.email.send(
+            {
+              to: rendered.recipient,
+              recipientName: customer.name,
+              subject: rendered.subject ?? 'Notice from myCashflo',
+              text: rendered.message,
+              html: rendered.html,
+              invoiceNumber: verifiedInvoiceNumber,
+              idempotencyKey: explicitIdempotencyKey ?? effectiveIdempotencyKey,
+              isTest: dto.payload?.isTest === true,
+              testScope: dto.payload?.testScope,
+            },
+            emailConfig,
+          );
+          fullPayload.provider = sendResult.provider;
+        } else if (dto.channel === NotificationChannel.WHATSAPP && this.integrations?.whatsapp) {
+          const waConfig = await this.integrations.getRawConfig(tenantId, 'WHATSAPP_CLOUD');
+          sendResult = await this.integrations.whatsapp.send(
+            {
+              to: rendered.recipient,
+              recipientName: customer.name,
+              template: dto.template,
+              message: rendered.message,
+              payload: fullPayload,
+            },
+            waConfig,
+          );
+          fullPayload.provider = sendResult.provider || 'WHATSAPP_CLOUD';
+        } else if (dto.channel === NotificationChannel.SMS && this.integrations?.sms) {
+          const smsConfig = await this.integrations.getRawConfig(tenantId, 'SMS_GATEWAY');
+          sendResult = await this.integrations.sms.send(
+            {
+              to: rendered.recipient,
+              recipientName: customer.name,
+              template: dto.template,
+              message: rendered.message,
+              payload: fullPayload,
+            },
+            smsConfig,
+          );
+          fullPayload.provider = sendResult.provider || 'SMS_GATEWAY';
+        } else {
+          sendResult = {
+            messageId: `msg_unconfigured_${Date.now()}`,
+            provider: 'NONE',
+            status: 'FAILED',
+            outcomeClass: 'CONFIRMED_NOT_SENT',
+            isSimulated: true,
+            idempotencyForwarded: false,
+            idempotencyEnforcedByProvider: false,
+            error: `Channel ${dto.channel} is not configured or unsupported`,
+          };
+          fullPayload.provider = 'NONE';
+        }
+      } catch (adapterErr: any) {
+        const errMsg = adapterErr?.message || 'Unexpected exception during external provider dispatch';
+        this.logger.error(
+          JSON.stringify({
+            event: 'notification.dispatch_exception_uncertain',
+            tenantId,
+            customerId: customer.id,
+            channel: dto.channel,
+            template: dto.template,
+            outboxId: outboxLease?.jobId ?? null,
+            error: errMsg,
+          }),
+        );
+        if (outboxLease) {
+          await (this.prisma as any).notificationOutbox.updateMany({
+            where: { id: outboxLease.jobId, tenantId, leaseToken: outboxLease.leaseToken },
+            data: {
+              status: OutboxJobStatus.UNCERTAIN,
+              lastError: errMsg,
+            },
+          });
+        }
+        await this.auditLogs.log({
+          tenantId,
+          userId,
+          action: 'notification.dispatch_uncertain',
+          entityType: 'NotificationOutbox',
+          entityId: outboxLease?.jobId ?? effectiveIdempotencyKey,
+          metadata: {
+            channel: dto.channel,
+            template: dto.template,
+            customerId: customer.id,
+            outcomeClass: 'UNCERTAIN',
+            error: errMsg,
+          },
+        });
+        throw new AmbiguousNotificationOutcomeException(
+          `External notification dispatch failed with ambiguous outcome: ${errMsg}`,
+          { outboxId: outboxLease?.jobId },
+        );
+      }
+
+      fullPayload.providerMessageId = sendResult.messageId;
+      fullPayload.isSimulated = sendResult.isSimulated;
+      fullPayload.idempotencyForwarded = Boolean(sendResult.idempotencyForwarded);
+      fullPayload.idempotencyEnforcedByProvider = Boolean(sendResult.idempotencyEnforcedByProvider);
+      fullPayload.idempotencyMechanism = sendResult.idempotencyMechanism ?? 'NONE';
+
+      outcomeClass = this.classifyAdapterSendResult(sendResult);
+      fullPayload.outcomeClass = outcomeClass;
+
+      if (sendResult.status === 'FAILED') {
+        status = NotifStatus.FAILED;
+        sentAt = null;
+        failReason =
+          sendResult.error ||
+          (dto.channel === NotificationChannel.WHATSAPP
+            ? 'WhatsApp provider rejected delivery'
+            : dto.channel === NotificationChannel.SMS
+              ? 'SMS provider rejected delivery'
+              : 'Provider rejected email delivery');
+        fullPayload.failReason = failReason;
+      } else {
+        status = sendResult.status as NotifStatus;
+      }
+    } else {
+      fullPayload.outcomeClass = 'CONFIRMED_NOT_SENT';
+    }
+
+    // 8. Persist notification in database & finalize Outbox atomically (handling post-acceptance persistence failure)
+    let notification: any;
+    try {
+      const persistOp = async (db: any) => {
+        const created = await db.notification.create({
+          data: {
+            customerId: customer.id,
+            channel: dto.channel,
+            template: dto.template,
+            payload: fullPayload,
+            status,
+            sentAt,
+            failReason,
+            tenantId,
+          },
+          include: {
+            customer: { select: { id: true, name: true, phone: true, email: true } },
+          },
+        });
+
+        if (outboxLease && db.notificationOutbox) {
+          const outboxFinalStatus =
+            outcomeClass === 'UNCERTAIN'
+              ? OutboxJobStatus.UNCERTAIN
+              : status === NotifStatus.FAILED
+                ? OutboxJobStatus.FAILED
+                : OutboxJobStatus.COMPLETED;
+          const now = new Date();
+          const outboxUpdate = await db.notificationOutbox.updateMany({
+            where: {
+              id: outboxLease.jobId,
+              tenantId,
+              leaseToken: outboxLease.leaseToken,
+            },
+            data: {
+              status: outboxFinalStatus,
+              notificationId: created.id,
+              provider: fullPayload.provider ?? null,
+              providerMessageId: fullPayload.providerMessageId ?? null,
+              sentAt: status === NotifStatus.FAILED ? null : sentAt,
+              completedAt: outboxFinalStatus === OutboxJobStatus.UNCERTAIN ? null : now,
+              lastError: failReason ?? null,
+            },
+          });
+          if (!outboxUpdate || outboxUpdate.count !== 1) {
+            throw new ConflictException(
+              `Outbox lease lost before finalizing notification ${created.id}`,
+            );
+          }
+        }
+        return created;
+      };
+
+      if (hasOutboxModel && typeof (this.prisma as any).$transaction === 'function') {
+        notification = await (this.prisma as any).$transaction(persistOp);
+      } else {
+        notification = await persistOp(this.prisma);
+      }
+    } catch (persistErr: any) {
+      if (status !== NotifStatus.FAILED || outcomeClass === 'UNCERTAIN') {
+        const errMsg = persistErr?.message || 'Database persistence failed after provider dispatch';
+        this.logger.error(
+          JSON.stringify({
+            event: 'notification.persistence_failed_post_send',
+            tenantId,
+            customerId: customer.id,
+            channel: dto.channel,
+            template: dto.template,
+            outboxId: outboxLease?.jobId ?? null,
+            provider: fullPayload.provider ?? null,
+            providerMessageId: fullPayload.providerMessageId ?? null,
+            error: errMsg,
+          }),
+        );
+        if (outboxLease && hasOutboxModel) {
+          await (this.prisma as any).notificationOutbox
+            .updateMany({
+              where: {
+                id: outboxLease.jobId,
+                tenantId,
+                leaseToken: outboxLease.leaseToken,
+              },
+              data: {
+                status: OutboxJobStatus.UNCERTAIN,
+                provider: fullPayload.provider ?? null,
+                providerMessageId: fullPayload.providerMessageId ?? null,
+                lastError: `Persistence failed after provider response: ${errMsg}`,
+              },
+            })
+            .catch(() => {});
+        }
+        await this.auditLogs
+          .log({
+            tenantId,
+            userId,
+            action: 'notification.dispatch_uncertain',
+            entityType: 'NotificationOutbox',
+            entityId: outboxLease?.jobId ?? effectiveIdempotencyKey,
+            metadata: {
+              channel: dto.channel,
+              template: dto.template,
+              customerId: customer.id,
+              provider: fullPayload.provider ?? null,
+              providerMessageId: fullPayload.providerMessageId ?? null,
+              outcomeClass: 'UNCERTAIN',
+              error: errMsg,
+            },
+          })
+          .catch(() => {});
+
+        throw new AmbiguousNotificationOutcomeException(
+          `Notification may have been accepted by provider, but database persistence failed: ${errMsg}`,
+          {
+            outboxId: outboxLease?.jobId,
+            providerMessageId: fullPayload.providerMessageId ?? null,
+          },
+        );
+      }
+      throw persistErr;
+    }
+
+    // 9. Record structured audit log
     await this.auditLogs.log({
       tenantId,
       userId,
-      action: 'notification.dispatched',
+      action:
+        outcomeClass === 'UNCERTAIN'
+          ? 'notification.dispatch_uncertain'
+          : 'notification.dispatched',
       entityType: 'Notification',
       entityId: notification.id,
       metadata: {
@@ -913,13 +1190,328 @@ export class NotificationsService {
         template: dto.template,
         customerId: customer.id,
         status,
+        outcomeClass,
         failReason,
-        providerMessageId: (fullPayload as any).providerMessageId,
-        isSimulated: (fullPayload as any).isSimulated,
+        outboxId: outboxLease?.jobId ?? null,
+        providerMessageId: fullPayload.providerMessageId,
+        isSimulated: fullPayload.isSimulated,
+        idempotencyForwarded: fullPayload.idempotencyForwarded ?? false,
+        idempotencyEnforcedByProvider: fullPayload.idempotencyEnforcedByProvider ?? false,
       },
     });
 
-    return notification;
+    return Object.assign(notification, {
+      outcomeClass,
+      outboxId: outboxLease?.jobId,
+    });
+  }
+
+  private classifyAdapterSendResult(sendResult: any): ProviderOutcomeClass {
+    if (!sendResult || sendResult.status !== 'FAILED') {
+      return sendResult?.outcomeClass ?? (sendResult?.status === 'DELIVERED' ? 'DELIVERED' : 'SENT');
+    }
+    if (
+      sendResult.outcomeClass === 'CONFIRMED_NOT_SENT' ||
+      sendResult.outcomeClass === 'PROVIDER_REJECTED' ||
+      sendResult.outcomeClass === 'UNCERTAIN'
+    ) {
+      return sendResult.outcomeClass;
+    }
+    if (
+      sendResult.raw?.ambiguousOutcome === true ||
+      sendResult.raw?.networkError === true ||
+      sendResult.raw?.isTimeout === true ||
+      /timed out|timeout|etimedout|econnreset|econnrefused|network error|http 5\d\d|http 408/i.test(
+        String(sendResult.error || ''),
+      )
+    ) {
+      return 'UNCERTAIN';
+    }
+    return 'CONFIRMED_NOT_SENT';
+  }
+
+  private async acquireOutboxDispatchLease(args: {
+    tenantId: string;
+    userId: string;
+    customer: any;
+    dto: DispatchNotificationDto;
+    invoiceId: string | null;
+    idempotencyKey: string;
+    payload: Record<string, any>;
+    preSendFailed: boolean;
+    failReason: string | null;
+  }): Promise<{
+    jobId: string;
+    leaseToken?: string;
+    shortCircuitResult?: any;
+  }> {
+    const {
+      tenantId,
+      userId,
+      customer,
+      dto,
+      invoiceId,
+      idempotencyKey,
+      payload,
+      preSendFailed,
+      failReason,
+    } = args;
+    const outboxRepo = (this.prisma as any).notificationOutbox;
+    const now = new Date();
+    const leaseToken = `nlease_${crypto.randomUUID()}`;
+    const workerId = `api:${process.pid}`;
+    const leaseExpiresAt = new Date(now.getTime() + OUTBOX_DISPATCH_LEASE_MS);
+
+    let existing = await outboxRepo.findUnique({
+      where: { tenantId_idempotencyKey: { tenantId, idempotencyKey } },
+    });
+
+    if (!existing) {
+      try {
+        const created = await outboxRepo.create({
+          data: {
+            tenantId,
+            customerId: customer.id,
+            invoiceId,
+            paymentId: null,
+            jobType: OutboxJobType.CUSTOM_NOTIFICATION,
+            channel: dto.channel,
+            template: dto.template,
+            stage: null,
+            idempotencyKey,
+            status: preSendFailed ? OutboxJobStatus.FAILED : OutboxJobStatus.DISPATCHING,
+            claimedAt: preSendFailed ? null : now,
+            claimedBy: preSendFailed ? null : workerId,
+            leaseToken: preSendFailed ? null : leaseToken,
+            leaseExpiresAt: preSendFailed ? null : leaseExpiresAt,
+            dispatchStartedAt: preSendFailed ? null : now,
+            claimCount: preSendFailed ? 0 : 1,
+            deliveryAttempts: preSendFailed ? 0 : 1,
+            payload,
+            lastError: preSendFailed ? failReason : null,
+            completedAt: preSendFailed ? now : null,
+          },
+        });
+        return {
+          jobId: created.id,
+          leaseToken: preSendFailed ? undefined : leaseToken,
+        };
+      } catch (err: any) {
+        if (
+          err?.code === 'P2002' ||
+          err?.message?.includes('Unique constraint failed')
+        ) {
+          existing = await outboxRepo.findUnique({
+            where: { tenantId_idempotencyKey: { tenantId, idempotencyKey } },
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (!existing) {
+      throw new ConflictException('Unable to reserve NotificationOutbox idempotency record');
+    }
+
+    const loadLinkedNotification = async () => {
+      if (!existing.notificationId) return null;
+      return this.prisma.notification.findFirst({
+        where: { id: existing.notificationId, tenantId },
+        include: {
+          customer: { select: { id: true, name: true, phone: true, email: true } },
+        },
+      });
+    };
+
+    if (existing.status === OutboxJobStatus.COMPLETED) {
+      const linked = await loadLinkedNotification();
+      if (linked) {
+        return {
+          jobId: existing.id,
+          shortCircuitResult: Object.assign(linked, {
+            deduplicated: true,
+            outboxId: existing.id,
+            outcomeClass: 'SENT' as ProviderOutcomeClass,
+          }),
+        };
+      }
+      return {
+        jobId: existing.id,
+        shortCircuitResult: {
+          id: existing.notificationId ?? existing.id,
+          tenantId,
+          customerId: customer.id,
+          channel: existing.channel,
+          template: existing.template,
+          status: NotifStatus.SENT,
+          sentAt: existing.sentAt ?? existing.completedAt ?? existing.updatedAt,
+          failReason: null,
+          payload: {
+            ...(existing.payload ?? {}),
+            provider: existing.provider,
+            providerMessageId: existing.providerMessageId,
+            outboxId: existing.id,
+            outcomeClass: 'SENT',
+          },
+          deduplicated: true,
+          outboxId: existing.id,
+          outcomeClass: 'SENT' as ProviderOutcomeClass,
+        },
+      };
+    }
+
+    if (existing.status === OutboxJobStatus.SUPPRESSED) {
+      const linked = await loadLinkedNotification();
+      if (linked) {
+        return {
+          jobId: existing.id,
+          shortCircuitResult: Object.assign(linked, {
+            deduplicated: true,
+            outboxId: existing.id,
+            outcomeClass: 'CONFIRMED_NOT_SENT' as ProviderOutcomeClass,
+          }),
+        };
+      }
+      throw new BadRequestException(existing.lastError || 'Outreach suppressed');
+    }
+
+    if (
+      existing.status === OutboxJobStatus.CLAIMED ||
+      existing.status === OutboxJobStatus.DISPATCHING
+    ) {
+      const leaseExpired =
+        (existing.leaseExpiresAt && new Date(existing.leaseExpiresAt).getTime() <= now.getTime()) ||
+        (!existing.leaseExpiresAt &&
+          existing.updatedAt &&
+          new Date(existing.updatedAt).getTime() + OUTBOX_DISPATCH_LEASE_MS <= now.getTime());
+
+      if (leaseExpired) {
+        await outboxRepo.updateMany({
+          where: {
+            id: existing.id,
+            tenantId,
+            status: existing.status,
+            leaseToken: existing.leaseToken ?? null,
+          },
+          data: {
+            status: OutboxJobStatus.UNCERTAIN,
+            lastError:
+              existing.lastError ||
+              'Outbox dispatch lease expired before completion; external outcome is UNCERTAIN',
+          },
+        });
+        await this.auditLogs.log({
+          tenantId,
+          userId,
+          action: 'notification.dispatch_uncertain',
+          entityType: 'NotificationOutbox',
+          entityId: existing.id,
+          metadata: {
+            channel: dto.channel,
+            template: dto.template,
+            customerId: customer.id,
+            reason: 'stale_outbox_lease_expired',
+          },
+        });
+        throw new AmbiguousNotificationOutcomeException(
+          'Previous notification dispatch lease expired before completion; manual reconciliation required',
+          { outboxId: existing.id, providerMessageId: existing.providerMessageId },
+        );
+      }
+
+      throw new ConflictException(
+        'Notification dispatch for this idempotency key is already in progress',
+      );
+    }
+
+    if (existing.status === OutboxJobStatus.UNCERTAIN) {
+      throw new AmbiguousNotificationOutcomeException(
+        'Notification dispatch has an UNCERTAIN external outcome and cannot be automatically retried',
+        { outboxId: existing.id, providerMessageId: existing.providerMessageId },
+      );
+    }
+
+    if (
+      existing.status === OutboxJobStatus.FAILED ||
+      existing.status === OutboxJobStatus.DEAD_LETTER
+    ) {
+      const linked = await loadLinkedNotification();
+      if (linked) {
+        return {
+          jobId: existing.id,
+          shortCircuitResult: Object.assign(linked, {
+            deduplicated: true,
+            outboxId: existing.id,
+            outcomeClass: 'CONFIRMED_NOT_SENT' as ProviderOutcomeClass,
+          }),
+        };
+      }
+      return {
+        jobId: existing.id,
+        shortCircuitResult: {
+          id: existing.notificationId ?? existing.id,
+          tenantId,
+          customerId: customer.id,
+          channel: existing.channel,
+          template: existing.template,
+          status: NotifStatus.FAILED,
+          sentAt: null,
+          failReason: existing.lastError || 'Prior dispatch failed before delivery',
+          payload: {
+            ...(existing.payload ?? {}),
+            outboxId: existing.id,
+            outcomeClass: 'CONFIRMED_NOT_SENT',
+          },
+          deduplicated: true,
+          outboxId: existing.id,
+          outcomeClass: 'CONFIRMED_NOT_SENT' as ProviderOutcomeClass,
+        },
+      };
+    }
+
+    // PENDING or RETRY_WAIT (including operator-reconciled CONFIRMED_NOT_SENT reset to PENDING)
+    if (preSendFailed) {
+      await outboxRepo.updateMany({
+        where: {
+          id: existing.id,
+          tenantId,
+          status: { in: [OutboxJobStatus.PENDING, OutboxJobStatus.RETRY_WAIT] },
+        },
+        data: {
+          status: OutboxJobStatus.FAILED,
+          lastError: failReason,
+          completedAt: now,
+        },
+      });
+      return { jobId: existing.id };
+    }
+
+    const claimed = await outboxRepo.updateMany({
+      where: {
+        id: existing.id,
+        tenantId,
+        status: { in: [OutboxJobStatus.PENDING, OutboxJobStatus.RETRY_WAIT] },
+      },
+      data: {
+        status: OutboxJobStatus.DISPATCHING,
+        claimedAt: now,
+        claimedBy: workerId,
+        leaseToken,
+        leaseExpiresAt,
+        dispatchStartedAt: now,
+        claimCount: { increment: 1 },
+        deliveryAttempts: { increment: 1 },
+        lastError: null,
+      },
+    });
+    if (!claimed || claimed.count !== 1) {
+      throw new ConflictException(
+        'Concurrent worker already claimed notification outbox job',
+      );
+    }
+
+    return { jobId: existing.id, leaseToken };
   }
 
   async triggerAutomatedReminders(user: AuthUser) {
