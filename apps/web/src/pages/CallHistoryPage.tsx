@@ -363,7 +363,7 @@ export function CallHistoryView({ hideHeader }: { hideHeader?: boolean } = {}) {
                                     controls
                                     autoPlay
                                     className="h-8 w-48 rounded"
-                                    src={`/api/calls/${c.id}/recording/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`}
+                                    src={callsApi.getRecordingStreamUrl(c.id, token)}
                                   >
                                     Your browser does not support audio playback.
                                   </audio>
@@ -665,7 +665,7 @@ export function CallHistoryView({ hideHeader }: { hideHeader?: boolean } = {}) {
                   <audio
                     controls
                     className="h-8 rounded w-64"
-                    src={`/api/calls/${selectedCallForDetails.id}/recording/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`}
+                    src={callsApi.getRecordingStreamUrl(selectedCallForDetails.id, token)}
                   >
                     Your browser does not support audio playback.
                   </audio>

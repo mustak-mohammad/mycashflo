@@ -8,6 +8,35 @@ export interface CallListParams {
   customerId?: string
 }
 
+function getApiBaseUrl(): string {
+  const envBase = typeof import.meta.env.VITE_API_URL === 'string' ? import.meta.env.VITE_API_URL.trim() : ''
+  const rawBase = envBase || client.defaults?.baseURL || '/api'
+  return rawBase.replace(/\/+$/, '') || '/api'
+}
+
+function normalizeApiPath(path: string): string {
+  const withLeadingSlash = path.startsWith('/') ? path : `/${path}`
+  const stripped = withLeadingSlash.replace(/^(\/api)+(?=\/|$)/, '')
+  return stripped || '/'
+}
+
+function appendTokenQuery(url: string, token?: string): string {
+  if (!token) return url
+  const separator = url.includes('?') ? '&' : '?'
+  return `${url}${separator}token=${encodeURIComponent(token)}`
+}
+
+function resolveApiUrl(path: string, token?: string): string {
+  const trimmed = path.trim()
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed
+  }
+  const baseUrl = getApiBaseUrl()
+  const normalizedPath = normalizeApiPath(trimmed)
+  const fullUrl = normalizedPath === '/' ? baseUrl : `${baseUrl}${normalizedPath}`
+  return appendTokenQuery(fullUrl, token)
+}
+
 function triggerCsvDownload(data: BlobPart, filename: string) {
   const blob = new Blob([data], { type: 'text/csv;charset=utf-8;' })
   const url = window.URL.createObjectURL(blob)
@@ -31,6 +60,9 @@ export const callsApi = {
     const response = await client.get('/calls/export', { params, responseType: 'blob' })
     triggerCsvDownload(response.data, `call-history-${new Date().toISOString().slice(0, 10)}.csv`)
   },
+
+  getRecordingStreamUrl: (id: string, token?: string) =>
+    resolveApiUrl(`/calls/${id}/recording/stream`, token),
 
   getRecording: (id: string) =>
     client
@@ -77,9 +109,11 @@ export const callsApi = {
       )
     }
     const token = localStorage.getItem('mcf_access_token') || localStorage.getItem('token') || ''
-    // If the endpoint starts with /api/, strip it so client baseURL (/api) does not duplicate to /api/api/
-    let rawEndpoint = data.downloadUrl || `/calls/${id}/recording/download`
-    const downloadEndpoint = rawEndpoint.startsWith('/api/') ? rawEndpoint.replace(/^\/api/, '') : rawEndpoint
+    // If the endpoint starts with /api/, strip it so client baseURL (/api or VITE_API_URL) does not duplicate /api
+    const rawEndpoint = (data.downloadUrl || `/calls/${id}/recording/download`).trim()
+    const downloadEndpoint = /^https?:\/\//i.test(rawEndpoint)
+      ? rawEndpoint
+      : normalizeApiPath(rawEndpoint)
 
     const ext = 'webm'
     const filename = `call-recording-${label ?? id}.${ext}`
@@ -99,12 +133,8 @@ export const callsApi = {
         window.URL.revokeObjectURL(url)
       }, 100)
     } catch {
-      // Fallback: direct window open with query token auth
-      const apiPrefix = '/api'
-      const endpointPath = downloadEndpoint.startsWith('/') ? downloadEndpoint : `/${downloadEndpoint}`
-      const fullUrl = token
-        ? `${apiPrefix}${endpointPath}?token=${encodeURIComponent(token)}`
-        : `${apiPrefix}${endpointPath}`
+      // Fallback: direct window open using centralized API base URL
+      const fullUrl = resolveApiUrl(downloadEndpoint, token)
       window.open(fullUrl, '_blank')
     }
   },

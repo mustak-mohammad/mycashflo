@@ -1889,7 +1889,7 @@ export default function VoicePage() {
                 <audio
                   controls
                   className="w-full h-8 rounded"
-                  src={`/api/calls/${sessionId}/recording/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`}
+                  src={callsApi.getRecordingStreamUrl(sessionId, token)}
                 >
                   Your browser does not support audio playback.
                 </audio>
