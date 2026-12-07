@@ -74,7 +74,11 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
         messageId: `msg_err_${Date.now()}`,
         provider: 'RESEND',
         status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
         isSimulated: !deliveryEnabled,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: `Invalid recipient email address syntax: ${cleanTo}`,
       };
     }
@@ -86,7 +90,11 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
         messageId: `msg_disabled_${Date.now()}`,
         provider: 'RESEND',
         status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
         isSimulated: true,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: 'Email delivery is disabled by safety policy (EMAIL_DELIVERY_ENABLED is false)',
         raw: {
           simulated: true,
@@ -107,7 +115,11 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
         messageId: `msg_no_key_${Date.now()}`,
         provider: 'RESEND',
         status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
         isSimulated: false,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: 'Email delivery is enabled, but RESEND_API_KEY is not configured.',
         raw: {
           missingCredentials: true,
@@ -138,7 +150,11 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
           messageId: `msg_blocked_${Date.now()}`,
           provider: 'RESEND',
           status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
           isSimulated: true,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           error: `Safety Guard: Delivery to real customer address '${cleanTo}' is blocked in non-production. Target must match EMAIL_TEST_RECIPIENT (${allowedTarget || 'not set'}).`,
         };
       }
@@ -154,87 +170,129 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
       ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : []),
     };
 
-    if (input.idempotencyKey) {
-      payload.headers = { 'X-Entity-Ref-ID': input.idempotencyKey };
+    const normalizedIdempKey = input.idempotencyKey?.trim().slice(0, 256) || undefined;
+
+    if (normalizedIdempKey) {
+      payload.headers = { 'X-Entity-Ref-ID': normalizedIdempKey };
     }
 
-    // HTTP Dispatch with transient retry logic (up to 2 retries for 5xx/network errors)
-    const maxRetries = 2;
-    let attempt = 0;
-    let lastError: string | null = null;
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    };
+    if (normalizedIdempKey) {
+      // Forward HTTP Idempotency-Key header on single attempt; do NOT blindly retry ambiguous errors
+      // because provider deduplication cannot be assumed guaranteed without live verification.
+      requestHeaders['Idempotency-Key'] = normalizedIdempKey;
+    }
 
-    while (attempt <= maxRetries) {
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: requestHeaders,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000), // 10 second timeout
+      });
+
+      let data: any = null;
       try {
-        const response = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10000), // 10 second timeout
-        });
+        data = await response.json();
+      } catch {
+        data = null;
+      }
 
-        const data = (await response.json()) as any;
-
-        if (response.ok && data?.id) {
-          return {
-            messageId: data.id,
-            provider: 'RESEND',
-            status: 'SENT',
-            isSimulated: false,
-            raw: data,
-          };
-        }
-
-        const rawErrMsg = data?.message || `Resend API returned HTTP ${response.status}`;
-        const safeErrMsg = this.sanitizeSecretString(rawErrMsg);
-        lastError = safeErrMsg;
-
-        // Only retry on transient 5xx server errors
-        if (response.status >= 500 && attempt < maxRetries) {
-          attempt++;
-          const delay = Math.pow(2, attempt) * 200;
-          await new Promise((res) => setTimeout(res, delay));
-          continue;
-        }
-
-        this.logger.warn(`Resend delivery rejected (${response.status}): ${safeErrMsg}`);
+      if (response.ok && data?.id) {
         return {
-          messageId: `msg_failed_${Date.now()}`,
+          messageId: data.id,
           provider: 'RESEND',
-          status: 'FAILED',
+          status: 'SENT',
+          outcomeClass: 'SENT',
           isSimulated: false,
-          error: safeErrMsg,
+          httpStatus: response.status,
+          idempotencyForwarded: Boolean(normalizedIdempKey),
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: normalizedIdempKey ? 'HTTP_IDEMPOTENCY_KEY_BEST_EFFORT' : 'NONE',
           raw: data,
         };
-      } catch (networkErr: any) {
-        const isTimeout =
-          networkErr?.name === 'TimeoutError' ||
-          networkErr?.name === 'AbortError' ||
-          networkErr?.code === 'ETIMEDOUT';
-        const rawNetMsg = isTimeout
-          ? 'Resend API request timed out'
-          : networkErr.message || 'Network error communicating with Resend';
-        lastError = this.sanitizeSecretString(rawNetMsg);
-        if (attempt < maxRetries) {
-          attempt++;
-          const delay = Math.pow(2, attempt) * 200;
-          await new Promise((res) => setTimeout(res, delay));
-          continue;
-        }
-        break;
       }
-    }
 
-    this.logger.error(`Resend request failed after ${attempt} attempts: ${lastError}`);
-    return {
-      messageId: `msg_err_${Date.now()}`,
-      provider: 'RESEND',
-      status: 'FAILED',
-      isSimulated: false,
-      error: lastError || 'Unknown delivery failure',
-    };
+      if (response.ok) {
+        this.logger.error(
+          `Resend returned HTTP ${response.status} without a confirmation ID; treating outcome as UNCERTAIN`,
+        );
+        return {
+          messageId: `msg_uncertain_${Date.now()}`,
+          provider: 'RESEND',
+          status: 'FAILED',
+          outcomeClass: 'UNCERTAIN',
+          isSimulated: false,
+          httpStatus: response.status,
+          idempotencyForwarded: Boolean(normalizedIdempKey),
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: normalizedIdempKey ? 'HTTP_IDEMPOTENCY_KEY_BEST_EFFORT' : 'NONE',
+          error: `Resend API returned HTTP ${response.status} without confirmation ID`,
+          raw: { ambiguousOutcome: true, httpStatus: response.status, data },
+        };
+      }
+
+      const rawErrMsg = data?.message || `Resend API returned HTTP ${response.status}`;
+      const safeErrMsg = this.sanitizeSecretString(rawErrMsg);
+      const isAmbiguousHttpStatus = response.status >= 500 || response.status === 408;
+
+      this.logger.warn(
+        `Resend delivery ${isAmbiguousHttpStatus ? 'ambiguous' : 'rejected'} (${response.status}): ${safeErrMsg}`,
+      );
+
+      return {
+        messageId: `msg_${isAmbiguousHttpStatus ? 'uncertain' : 'failed'}_${Date.now()}`,
+        provider: 'RESEND',
+        status: 'FAILED',
+        outcomeClass: isAmbiguousHttpStatus ? 'UNCERTAIN' : 'PROVIDER_REJECTED',
+        isSimulated: false,
+        httpStatus: response.status,
+        idempotencyForwarded: Boolean(normalizedIdempKey),
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: normalizedIdempKey ? 'HTTP_IDEMPOTENCY_KEY_BEST_EFFORT' : 'NONE',
+        error: safeErrMsg,
+        raw: {
+          ...(typeof data === 'object' && data !== null ? data : {}),
+          httpStatus: response.status,
+          ambiguousOutcome: isAmbiguousHttpStatus,
+        },
+      };
+    } catch (networkErr: any) {
+      const isTimeout =
+        networkErr?.name === 'TimeoutError' ||
+        networkErr?.name === 'AbortError' ||
+        networkErr?.code === 'ETIMEDOUT';
+      const rawNetMsg = isTimeout
+        ? 'Resend API request timed out'
+        : networkErr?.message || 'Network error communicating with Resend';
+      const safeMsg = this.sanitizeSecretString(rawNetMsg);
+
+      this.logger.error(
+        `Resend request ended with ambiguous transport outcome (no automatic retry): ${safeMsg}`,
+      );
+
+      return {
+        messageId: `msg_err_${Date.now()}`,
+        provider: 'RESEND',
+        status: 'FAILED',
+        outcomeClass: 'UNCERTAIN',
+        isSimulated: false,
+        idempotencyForwarded: Boolean(normalizedIdempKey),
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: normalizedIdempKey ? 'HTTP_IDEMPOTENCY_KEY_BEST_EFFORT' : 'NONE',
+        error: safeMsg,
+        raw: {
+          networkError: true,
+          isTimeout: Boolean(isTimeout),
+          ambiguousOutcome: true,
+          error: safeMsg,
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
   }
 
   /**

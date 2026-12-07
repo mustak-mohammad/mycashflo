@@ -63,7 +63,11 @@ export class SmsGatewayAdapter implements MessagingAdapter {
         messageId: `sms_disabled_${Date.now()}`,
         provider: config?.provider || 'SMS_GATEWAY',
         status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
         isSimulated: true,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: 'SMS delivery is disabled by safety policy (SMS_DELIVERY_ENABLED is false)',
         raw: {
           simulated: true,
@@ -92,7 +96,11 @@ export class SmsGatewayAdapter implements MessagingAdapter {
           messageId: `sms_blocked_${Date.now()}`,
           provider: config?.provider || 'SMS_GATEWAY',
           status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
           isSimulated: true,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           error: `Safety Guard: Delivery to real customer phone '${this.maskPhone(cleanPhone)}' is blocked in non-production. Target must match SMS_TEST_RECIPIENT.`,
           raw: {
             safetyGuard: true,
@@ -111,7 +119,11 @@ export class SmsGatewayAdapter implements MessagingAdapter {
         messageId: `sms_no_creds_${Date.now()}`,
         provider,
         status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
         isSimulated: false,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: 'SMS provider credentials are missing (accountSid and authToken required)',
         raw: {
           missingCredentials: true,
@@ -123,12 +135,17 @@ export class SmsGatewayAdapter implements MessagingAdapter {
     }
 
     try {
-      // In live environment with credentials:
+      // NOTE: SMS gateway adapter does not yet implement provider-enforced idempotency;
+      // callers must never rely on SMS provider deduplication.
       return {
         messageId: `sms_live_${Date.now()}`,
         provider,
         status: 'SENT',
+        outcomeClass: 'SENT',
         isSimulated: false,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         raw: {
           to: cleanPhone,
           senderId: config.senderId || 'MCASHF',
@@ -138,14 +155,18 @@ export class SmsGatewayAdapter implements MessagingAdapter {
       };
     } catch (err: any) {
       const safeErr = this.sanitizeSecretString(err.message);
-      this.logger.warn(`Live SMS dispatch failed: ${safeErr}`);
+      this.logger.warn(`Live SMS dispatch ambiguous failure: ${safeErr}`);
       return {
-        messageId: `sms_failed_${Date.now()}`,
+        messageId: `sms_uncertain_${Date.now()}`,
         provider,
         status: 'FAILED',
+        outcomeClass: 'UNCERTAIN',
         isSimulated: false,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
         error: safeErr,
-        raw: { error: safeErr },
+        raw: { error: safeErr, ambiguousOutcome: true },
       };
     }
   }

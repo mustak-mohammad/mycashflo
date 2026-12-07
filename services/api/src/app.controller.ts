@@ -1,6 +1,9 @@
-import { Controller, Get, Put, Body, Query, UseGuards, Optional } from '@nestjs/common';
+import { Controller, Get, Put, Body, Query, UseGuards, Optional, ForbiddenException } from '@nestjs/common';
 import { ApiOperation, ApiTags, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { JwtAuthGuard } from './auth/jwt-auth.guard.js';
+import { RolesGuard } from './auth/roles.guard.js';
+import { Roles } from './auth/roles.decorator.js';
+import { UserRole } from '@prisma/client';
 import { CurrentUser } from './auth/current-user.decorator.js';
 import type { AuthUser } from './auth/current-user.decorator.js';
 import { PrismaService } from './prisma/prisma.service.js';
@@ -461,9 +464,15 @@ export class AppController {
 
   @Put('dashboard/preferences')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'Save dashboard widget preferences and filters per tenant' })
   async saveDashboardPreferences(@CurrentUser() user: AuthUser, @Body() prefs: any) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'MANAGER'].includes(user?.role)) {
+      throw new ForbiddenException(
+        'Access denied: Only ADMIN, MANAGER, or SUPER_ADMIN users can update tenant dashboard preferences',
+      );
+    }
     const { tenantId, userId } = user;
 
     if (this.prisma.integrationConfig?.upsert) {

@@ -262,14 +262,16 @@ describe('ResendEmailAdapter', () => {
       expect(result.error).toContain('[REDACTED_API_KEY]');
     });
 
-    it('8. should retry on transient 5xx server errors and return FAILED if retries fail', async () => {
+    it('8. should NOT automatically retry ambiguous 5xx server errors and classifies outcome as UNCERTAIN', async () => {
       process.env.EMAIL_DELIVERY_ENABLED = 'true';
       process.env.RESEND_API_KEY = 're_test_key_123456';
       process.env.EMAIL_TEST_RECIPIENT = 'delivered@resend.dev';
 
       let callCount = 0;
-      vi.spyOn(global, 'fetch').mockImplementation(async () => {
+      let sentHeaders: any = null;
+      vi.spyOn(global, 'fetch').mockImplementation(async (_url, init: any) => {
         callCount++;
+        sentHeaders = init?.headers;
         return {
           ok: false,
           status: 503,
@@ -279,12 +281,16 @@ describe('ResendEmailAdapter', () => {
 
       const result = await adapter.send({
         to: 'delivered@resend.dev',
-        subject: 'Test Retry',
-        text: 'Retry test',
+        subject: 'Test Ambiguous 503',
+        text: 'Single attempt test',
+        idempotencyKey: 'resend_key_503_1',
       });
 
-      expect(callCount).toBe(3); // 1 initial + 2 retries
+      expect(callCount).toBe(1); // Unsafe automatic retry removed
+      expect(sentHeaders?.['Idempotency-Key']).toBe('resend_key_503_1');
       expect(result.status).toBe('FAILED');
+      expect(result.outcomeClass).toBe('UNCERTAIN');
+      expect(result.idempotencyEnforcedByProvider).toBe(false);
       expect(result.error).toContain('Service Temporarily Unavailable');
     });
 

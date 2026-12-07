@@ -1,3 +1,7 @@
+import type { ProviderOutcomeClass } from './email-provider.interface.js';
+
+export type { ProviderOutcomeClass };
+
 export interface SendMessageInput {
   to: string;
   recipientName: string;
@@ -10,8 +14,13 @@ export interface SendMessageOutput {
   messageId: string;
   provider: string;
   status: 'SENT' | 'DELIVERED' | 'FAILED';
+  outcomeClass?: ProviderOutcomeClass;
   isSimulated: boolean;
   error?: string;
+  httpStatus?: number;
+  idempotencyForwarded?: boolean;
+  idempotencyEnforcedByProvider?: boolean;
+  idempotencyMechanism?: string;
   raw?: Record<string, any>;
 }
 

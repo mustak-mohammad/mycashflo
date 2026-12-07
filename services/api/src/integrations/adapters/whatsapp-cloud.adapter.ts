@@ -347,7 +347,11 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
           messageId: `wamid.blocked.${Date.now()}`,
           provider: 'WHATSAPP_CLOUD',
           status: 'DELIVERED',
+          outcomeClass: 'DELIVERED',
           isSimulated: true,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           raw: {
             simulated: true,
             safetyGuard: true,
@@ -370,7 +374,11 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
           messageId: `wamid.failed.${Date.now()}`,
           provider: 'WHATSAPP_CLOUD',
           status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
           isSimulated: true,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           error: contactVal.reason,
           raw: {
             safetyGuard: true,
@@ -408,6 +416,8 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
           };
         }
 
+        // Meta WhatsApp Cloud API does not enforce HTTP Idempotency-Key deduplication;
+        // deduplication relies strictly on durable application NotificationOutbox guarantees.
         const response = await fetch(`https://graph.facebook.com/v20.0/${phoneNumberId}/messages`, {
           method: 'POST',
           headers: {
@@ -419,18 +429,46 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
         });
 
         if (response.ok) {
-          const data = (await response.json()) as any;
-          const liveMsgId = data?.messages?.[0]?.id || messageId;
+          let data: any = null;
+          try {
+            data = await response.json();
+          } catch {
+            data = null;
+          }
+          const liveMsgId = data?.messages?.[0]?.id;
+          if (!liveMsgId) {
+            this.logger.error(
+              `WhatsApp Cloud API returned HTTP ${response.status} without message ID; treating outcome as UNCERTAIN`,
+            );
+            return {
+              messageId: `wamid.uncertain.${Date.now()}`,
+              provider: 'WHATSAPP_CLOUD',
+              status: 'FAILED',
+              outcomeClass: 'UNCERTAIN',
+              isSimulated: false,
+              httpStatus: response.status,
+              idempotencyForwarded: false,
+              idempotencyEnforcedByProvider: false,
+              idempotencyMechanism: 'NONE',
+              error: `WhatsApp Cloud API returned HTTP ${response.status} without confirmation ID`,
+              raw: { ambiguousOutcome: true, httpStatus: response.status, data },
+            };
+          }
           return {
             messageId: liveMsgId,
             provider: 'WHATSAPP_CLOUD',
             status: 'SENT',
+            outcomeClass: 'SENT',
             isSimulated: false,
+            httpStatus: response.status,
+            idempotencyForwarded: false,
+            idempotencyEnforcedByProvider: false,
+            idempotencyMechanism: 'NONE',
             raw: data,
           };
         }
 
-        // Meta returned an error status (e.g. 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 429 Rate Limit, 500 Server Error)
+        // Meta returned an error status
         let errorData: any = null;
         try {
           errorData = await response.json();
@@ -444,6 +482,7 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
         const errorCode = errorData?.error?.code;
         const errorSubcode = errorData?.error?.error_subcode;
         const fbtraceId = errorData?.error?.fbtrace_id;
+        const isAmbiguousHttpStatus = response.status >= 500 || response.status === 408;
 
         this.logger.error(
           `WhatsApp Cloud API error (HTTP ${response.status}${errorCode ? `, code: ${errorCode}` : ''}): ${safeErrMsg}`,
@@ -453,7 +492,12 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
           messageId: `wamid.failed.${Date.now()}`,
           provider: 'WHATSAPP_CLOUD',
           status: 'FAILED',
+          outcomeClass: isAmbiguousHttpStatus ? 'UNCERTAIN' : 'PROVIDER_REJECTED',
           isSimulated: false,
+          httpStatus: response.status,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           error: safeErrMsg,
           raw: {
             httpStatus: response.status,
@@ -461,6 +505,7 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
             errorSubcode,
             fbtraceId,
             error: safeErrMsg,
+            ambiguousOutcome: isAmbiguousHttpStatus,
             template: input.template,
             timestamp: new Date().toISOString(),
             errorData: typeof errorData === 'object' && errorData !== null ? errorData : undefined,
@@ -473,17 +518,22 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
           ? 'WhatsApp Cloud API request timed out'
           : err?.message || 'Network error communicating with WhatsApp Cloud API';
         const safeMsg = this.sanitizeSecretString(rawMsg);
-        this.logger.error(`WhatsApp Cloud API dispatch network failure: ${safeMsg}`);
+        this.logger.error(`WhatsApp Cloud API dispatch ambiguous failure: ${safeMsg}`);
 
         return {
           messageId: `wamid.err.${Date.now()}`,
           provider: 'WHATSAPP_CLOUD',
           status: 'FAILED',
+          outcomeClass: 'UNCERTAIN',
           isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
           error: safeMsg,
           raw: {
             networkError: true,
             isTimeout: Boolean(isTimeout),
+            ambiguousOutcome: true,
             error: safeMsg,
             template: input.template,
             timestamp: new Date().toISOString(),
@@ -497,7 +547,11 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
       messageId,
       provider: 'WHATSAPP_CLOUD',
       status: 'DELIVERED',
+      outcomeClass: 'DELIVERED',
       isSimulated: true,
+      idempotencyForwarded: false,
+      idempotencyEnforcedByProvider: false,
+      idempotencyMechanism: 'NONE',
       raw: {
         simulated: true,
         recipient: this.maskPhone(cleanPhone),

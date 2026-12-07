@@ -610,27 +610,35 @@ model AuditLog {
 
 // ── Action Proposals (AI Confirmation Workflow) ──────────────────────────────
 model ActionProposal {
-  id              String         @id @default(cuid())
-  actionType      String // e.g. 'record_payment_promise', 'dispute_invoice', 'send_notification'
-  toolName        String
-  parameters      Json
-  summary         String
-  riskLevel       ActionRisk     @default(MEDIUM)
-  status          ProposalStatus @default(PENDING) // PENDING, APPROVED, REJECTED, EXECUTED
-  rejectionReason String?
-  result          Json?
-  expiresAt       DateTime?
-  executedAt      DateTime?
-  proposedBy      String // e.g. 'CHOTU_AI' or userId
-  reviewedBy      String?
-  tenantId        String
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  id                     String         @id @default(cuid())
+  actionType             String // e.g. 'record_payment_promise', 'dispute_invoice', 'send_notification'
+  toolName               String
+  parameters             Json
+  summary                String
+  riskLevel              ActionRisk     @default(MEDIUM)
+  status                 ProposalStatus @default(PENDING) // PENDING, APPROVED, EXECUTING, EXECUTED, FAILED, UNCERTAIN, REJECTED
+  rejectionReason        String?
+  result                 Json?
+  expiresAt              DateTime?
+  executedAt             DateTime?
+  executingStartedAt     DateTime?
+  leaseExpiresAt         DateTime?
+  claimedBy              String?
+  reconciledBy           String?
+  reconciledAt           DateTime?
+  reconciliationDecision String?
+  reconciliationNotes    String?
+  proposedBy             String // userId of attributed human proposer (legacy 'CHOTU_AI' disallowed)
+  reviewedBy             String?
+  tenantId               String
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId])
   @@index([tenantId, status])
+  @@index([status, leaseExpiresAt])
 }
 
 enum ActionRisk {
@@ -642,8 +650,11 @@ enum ActionRisk {
 enum ProposalStatus {
   PENDING
   APPROVED
-  REJECTED
+  EXECUTING
   EXECUTED
+  FAILED
+  UNCERTAIN
+  REJECTED
 }
 
 // ── Saved Voice Prompts ───────────────────────────────────────────────────────

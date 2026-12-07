@@ -110,3 +110,29 @@ DATABASE_URL=postgresql://user:password@ep-xxx.us-east-2.aws.neon.tech/mycashflo
 **Decision:** PostgreSQL (not SQLite) even in development.
 
 **Reason:** myCashflo uses multi-tenant row-level isolation features and requires precise decimal handling for monetary values (DECIMAL(19,4)). SQLite does not support Prisma migrations for some of the features we need, and switching databases between dev and production introduces hard-to-find bugs.
+
+---
+
+### 7 — C-2 ActionProposal Crash Recovery, Outbox Idempotency & Operator Reconciliation
+
+**Lifecycle & Bounded Lease (`EXECUTING`):**
+- When an `ADMIN`, `MANAGER`, or `SUPER_ADMIN` claims a `PENDING` (or `APPROVED`) `ActionProposal`, `IntelligenceService.claimAndExecuteApprovedProposal` atomically sets `status = EXECUTING`, `executingStartedAt = NOW()`, `leaseExpiresAt = NOW() + AI_PROPOSAL_LEASE_MS` (default `60000` ms, bounded `5000..300000` ms), and a unique fencing token `claimedBy = exec_<uuid>`.
+- Final transition (`EXECUTING -> EXECUTED | FAILED | UNCERTAIN`) fences on `claimedBy` + `status = EXECUTING` so a paused worker whose lease was recovered cannot overwrite `UNCERTAIN` with `EXECUTED`.
+
+**Stale Execution Detection & Fail-Closed Policy:**
+- `IntelligenceService.recoverStaleExecutingProposals` (also exposed to privileged roles via `POST /api/intelligence/actions/recover-stale`) queries `status = EXECUTING` where `leaseExpiresAt <= NOW()` (or `leaseExpiresAt IS NULL` and `updatedAt <= NOW() - leaseMs`).
+- Active leases (`leaseExpiresAt > NOW()`) are never reclaimed or declared stale while legitimately running.
+- Expired `EXECUTING` proposals transition atomically to `UNCERTAIN` with audit action `ai.action_stale_executing_recovered`. Stale actions are **never** automatically retried.
+
+**Durable Notification Outbox & Outcome Classification:**
+- Notification-sending tools (`record_payment_promise`, `dispute_invoice`, `dispatch_reminder`) compute a deterministic business-action `idempotencyKey` (independent of `proposalId`) and persist dispatch intent in `NotificationOutbox` (`status = DISPATCHING`, `@@unique([tenantId, idempotencyKey])`) **before** calling any external adapter.
+- Pre-send rejections (`EMAIL_DELIVERY_ENABLED = false`, missing credentials, safety guards, DND/consent) and explicit 4xx provider rejections classify as `CONFIRMED_NOT_SENT` / `PROVIDER_REJECTED`.
+- Ambiguous transport errors (HTTP `5xx`, `408`, network errors, `AbortSignal.timeout`, post-acceptance DB persistence failures, or thrown adapter exceptions) classify as `UNCERTAIN`; `ResendEmailAdapter` sends a single attempt with HTTP `Idempotency-Key` (no blind retries on 5xx/timeout).
+
+**Operator Reconciliation Workflow (`POST /api/intelligence/actions/:id/reconcile`):**
+- Restricted to `ADMIN`, `MANAGER`, and `SUPER_ADMIN` (`AGENT` receives `403`); enforces separation of duties (`proposedBy !== reconciledBy` and rejects legacy `'CHOTU_AI'` / missing `proposedBy`).
+- Operators must inspect provider delivery logs / `providerMessageId` / `outboxId` and supply verification notes (`notes >= 5` chars) choosing one of:
+  1. `CONFIRMED_SENT`: Transitions proposal `UNCERTAIN -> EXECUTED` and linked `NotificationOutbox` `-> COMPLETED`.
+  2. `ABORTED`: Transitions proposal `UNCERTAIN -> REJECTED` and linked `NotificationOutbox` `-> FAILED`.
+  3. `CONFIRMED_NOT_SENT`: Transitions proposal `UNCERTAIN -> FAILED` (or with `retryAfterConfirmNotSent: true`, verifies linked `NotificationOutbox` is not `COMPLETED` or live-`DISPATCHING`, requeues the same `NotificationOutbox` key to `PENDING`, and executes the proposal once with the **same** business `idempotencyKey`).
+- Every reconciliation persists `reconciledBy`, `reconciledAt`, `reconciliationDecision`, `reconciliationNotes`, and emits audit log `ai.action_reconciled`.

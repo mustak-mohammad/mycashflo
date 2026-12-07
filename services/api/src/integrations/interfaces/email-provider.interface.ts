@@ -1,3 +1,10 @@
+export type ProviderOutcomeClass =
+  | 'SENT'
+  | 'DELIVERED'
+  | 'CONFIRMED_NOT_SENT'
+  | 'PROVIDER_REJECTED'
+  | 'UNCERTAIN';
+
 export interface SendEmailInput {
   to: string;
   from?: string;
@@ -17,8 +24,13 @@ export interface SendEmailOutput {
   messageId: string;
   provider: 'RESEND' | 'SIMULATED';
   status: 'SENT' | 'DELIVERED' | 'FAILED';
+  outcomeClass?: ProviderOutcomeClass;
   isSimulated: boolean;
   error?: string;
+  httpStatus?: number;
+  idempotencyForwarded?: boolean;
+  idempotencyEnforcedByProvider?: boolean;
+  idempotencyMechanism?: string;
   raw?: Record<string, any>;
 }
 
