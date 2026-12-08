@@ -267,7 +267,102 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   }
 
-  // 19. INTEGRATION_ENCRYPTION_KEY (required in production; validated for 32-byte key length whenever provided)
+  // 19. PASSWORD_RESET_EMAIL_ENABLED & FRONTEND_URL (dedicated password recovery email configuration)
+  const passwordResetEmailEnabled =
+    config.PASSWORD_RESET_EMAIL_ENABLED !== undefined &&
+    config.PASSWORD_RESET_EMAIL_ENABLED !== null &&
+    config.PASSWORD_RESET_EMAIL_ENABLED !== ''
+      ? String(config.PASSWORD_RESET_EMAIL_ENABLED).trim().toLowerCase()
+      : 'false';
+
+  if (
+    config.PASSWORD_RESET_EMAIL_ENABLED !== undefined &&
+    config.PASSWORD_RESET_EMAIL_ENABLED !== null &&
+    config.PASSWORD_RESET_EMAIL_ENABLED !== ''
+  ) {
+    if (passwordResetEmailEnabled !== 'true' && passwordResetEmailEnabled !== 'false') {
+      errors.push('PASSWORD_RESET_EMAIL_ENABLED must be "true" or "false"');
+    }
+  }
+
+  let hasValidHttpsFrontendOrigin = false;
+  if (
+    config.FRONTEND_URL !== undefined &&
+    config.FRONTEND_URL !== null &&
+    String(config.FRONTEND_URL).trim() !== ''
+  ) {
+    try {
+      const parsed = new URL(String(config.FRONTEND_URL).trim());
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+        errors.push('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
+      } else if (isProd && parsed.protocol.toLowerCase() !== 'https:') {
+        errors.push('FRONTEND_URL must use https:// in production');
+      } else if (
+        parsed.protocol.toLowerCase() !== 'https:' &&
+        parsed.protocol.toLowerCase() !== 'http:'
+      ) {
+        errors.push('FRONTEND_URL must start with https:// or http://');
+      } else if (parsed.protocol.toLowerCase() === 'https:') {
+        hasValidHttpsFrontendOrigin = true;
+      }
+    } catch {
+      errors.push('FRONTEND_URL must be a valid URL');
+    }
+  }
+
+  if (isProd && passwordResetEmailEnabled === 'true') {
+    const rawResendKey = config.RESEND_API_KEY;
+    const resendKeyStr = typeof rawResendKey === 'string' ? rawResendKey.trim() : '';
+    if (!resendKeyStr || isPlaceholderVal(resendKeyStr) || !resendKeyStr.startsWith('re_')) {
+      errors.push(
+        'RESEND_API_KEY is required (valid live re_ key) in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+      );
+    }
+
+    const hasFrontendUrl =
+      config.FRONTEND_URL !== undefined &&
+      config.FRONTEND_URL !== null &&
+      String(config.FRONTEND_URL).trim() !== '';
+
+    if (!hasFrontendUrl) {
+      const rawWebOrigin =
+        typeof config.WEB_ORIGIN === 'string' ? config.WEB_ORIGIN.trim() : '';
+      const origins = rawWebOrigin
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean);
+
+      let singleOriginValid = false;
+      if (origins.length === 1) {
+        try {
+          const parsedOrigin = new URL(origins[0]);
+          if (
+            parsedOrigin.protocol.toLowerCase() === 'https:' &&
+            !parsedOrigin.username &&
+            !parsedOrigin.password &&
+            !parsedOrigin.search &&
+            !parsedOrigin.hash
+          ) {
+            singleOriginValid = true;
+          }
+        } catch {
+          singleOriginValid = false;
+        }
+      }
+
+      if (!singleOriginValid) {
+        errors.push(
+          'A valid HTTPS FRONTEND_URL or unambiguous single HTTPS WEB_ORIGIN is required in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+        );
+      }
+    } else if (!hasValidHttpsFrontendOrigin) {
+      errors.push(
+        'FRONTEND_URL must be a valid HTTPS origin in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+      );
+    }
+  }
+
+  // 20. INTEGRATION_ENCRYPTION_KEY (required in production; validated for 32-byte key length whenever provided)
   const rawEncKey = config.INTEGRATION_ENCRYPTION_KEY;
   if (rawEncKey !== undefined && rawEncKey !== null && String(rawEncKey).trim() !== '') {
     try {

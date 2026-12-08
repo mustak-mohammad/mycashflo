@@ -6,6 +6,7 @@ import {
   BadRequestException,
   NotFoundException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
@@ -16,6 +17,7 @@ import type { LoginDto } from './dto/login.dto.js';
 import type { GoogleAuthDto } from './dto/google-auth.dto.js';
 import type { ChangePasswordDto } from './dto/change-password.dto.js';
 import { assertStrongPassword } from '../common/password-policy.js';
+import { PasswordResetEmailService } from './password-reset-email.service.js';
 
 const BCRYPT_ROUNDS = 12;
 
@@ -68,15 +70,40 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
+    @Optional() private readonly passwordResetEmail?: PasswordResetEmailService,
   ) {}
+
+  private nextRevocationTimestamp(existingValidAfter?: Date | null): Date {
+    const existingMs = existingValidAfter ? existingValidAfter.getTime() : 0;
+    // +1ms guarantees tokens minted earlier in the same millisecond satisfy iatMs < tokensValidAfter
+    return new Date(Math.max(Date.now() + 1, existingMs + 1));
+  }
+
+  private nextTokenIatMs(tokensValidAfter?: Date | null): number {
+    const validAfterMs = tokensValidAfter ? tokensValidAfter.getTime() : 0;
+    return Math.max(Date.now(), validAfterMs + 1);
+  }
+
+  private clearRotatedTokenCacheForUser(userId: string): void {
+    for (const [hash, entry] of this.recentlyRotatedTokens.entries()) {
+      if (entry.userId === userId) {
+        this.recentlyRotatedTokens.delete(hash);
+      }
+    }
+  }
 
   // ── Login ──────────────────────────────────────────────────────────────────
   async login(dto: LoginDto) {
+    const cleanEmail = dto.email.trim().toLowerCase();
+
     // Email addresses are tenant-scoped, so the same email can legitimately
     // belong to more than one tenant. Check each active account's hash rather
     // than authenticating whichever database row happens to be returned first.
     const candidates = await this.prisma.user.findMany({
-      where: { email: dto.email, isActive: true },
+      where: {
+        email: { equals: cleanEmail, mode: 'insensitive' },
+        isActive: true,
+      },
       include: { tenant: true },
     });
 
@@ -96,7 +123,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    const tokens = await this.issueTokens(user.id, user.tenantId, user.role);
+    const tokens = await this.issueTokens(user.id, user.tenantId, user.role, user.tokensValidAfter);
 
     this.logger.log(`User ${user.email} logged in (tenant: ${user.tenantId})`);
 
@@ -215,7 +242,7 @@ export class AuthService {
 
     const newPasswordHash = await bcrypt.hash(dto.newPassword, BCRYPT_ROUNDS);
 
-    const now = new Date();
+    const now = this.nextRevocationTimestamp(user.tokensValidAfter);
     await this.prisma.$transaction(async (tx) => {
       // 1. Update password hash and durable tokensValidAfter timestamp atomically
       await tx.user.update({
@@ -248,8 +275,9 @@ export class AuthService {
       });
     });
 
-    // 4. Invalidate all existing access tokens issued prior to this password rotation
+    // 4. Invalidate all existing access tokens and cached rotation grace entries for this user
     AuthService.revokeAccessTokensForUser(userId);
+    this.clearRotatedTokenCacheForUser(userId);
 
     this.logger.log(`Password changed successfully for user ${userId} (${user.email}). All active sessions revoked.`);
     return {
@@ -384,7 +412,7 @@ export class AuthService {
       this.logger.log(`Existing user authenticated via Google: ${email}`);
     }
 
-    const tokens = await this.issueTokens(user.id, user.tenantId, user.role);
+    const tokens = await this.issueTokens(user.id, user.tenantId, user.role, user.tokensValidAfter);
 
     return {
       user: {
@@ -403,14 +431,20 @@ export class AuthService {
   }
 
   // ── Issue JWT pair ─────────────────────────────────────────────────────────
-  async issueTokens(userId: string, tenantId: string, role: string) {
+  async issueTokens(userId: string, tenantId: string, role: string, tokensValidAfter?: Date | null) {
     const accessSecret = this.config.get<string>('JWT_ACCESS_SECRET');
     const refreshSecret = this.config.get<string>('JWT_REFRESH_SECRET');
     if (!accessSecret || !refreshSecret) {
       throw new UnauthorizedException('JWT secrets are not configured');
     }
 
-    const payload = { sub: userId, tenantId, role, jti: crypto.randomUUID() };
+    const payload = {
+      sub: userId,
+      tenantId,
+      role,
+      jti: crypto.randomUUID(),
+      iatMs: this.nextTokenIatMs(tokensValidAfter),
+    };
 
     const accessToken = this.jwt.sign(payload, {
       secret: accessSecret,
@@ -555,7 +589,13 @@ export class AuthService {
       }
 
       // Generate rotated token pair
-      const newPayload = { sub: user.id, tenantId: user.tenantId, role: user.role, jti: crypto.randomUUID() };
+      const newPayload = {
+        sub: user.id,
+        tenantId: user.tenantId,
+        role: user.role,
+        jti: crypto.randomUUID(),
+        iatMs: this.nextTokenIatMs(user.tokensValidAfter),
+      };
       const newAccessToken = this.jwt.sign(newPayload, {
         secret: this.config.get<string>('JWT_ACCESS_SECRET') as string,
         expiresIn: 3600,
@@ -607,7 +647,11 @@ export class AuthService {
   async logout(userId: string, rawRefreshToken?: string) {
     if (!rawRefreshToken || typeof rawRefreshToken !== 'string') {
       // If no specific refresh token is provided, revoke all active sessions for this user
-      const now = new Date();
+      const existing = await this.prisma.user.findUnique?.({
+        where: { id: userId },
+        select: { tokensValidAfter: true },
+      });
+      const now = this.nextRevocationTimestamp(existing?.tokensValidAfter);
       const updated = await this.prisma.$transaction(async (tx) => {
         const res = await tx.refreshToken.updateMany({
           where: { userId, revoked: false },
@@ -619,6 +663,8 @@ export class AuthService {
         });
         return res;
       });
+      AuthService.revokeAccessTokensForUser(userId);
+      this.clearRotatedTokenCacheForUser(userId);
       this.logger.log(`All active sessions revoked for user ${userId} (revoked count: ${updated.count})`);
       return { success: true, revokedCount: updated.count };
     }
@@ -657,18 +703,60 @@ export class AuthService {
       throw new BadRequestException('Email is required');
     }
 
-    const user = await this.prisma.user.findFirst({
-      where: { email, isActive: true },
-    });
+    const genericResponse = {
+      success: true,
+      message: 'If an account exists with that email address, password reset instructions have been issued.',
+    };
+
+    let matches: Array<{
+      id: string;
+      email: string;
+      name: string | null;
+      tenantId: string;
+      passwordHash: string;
+    }> = [];
+
+    if (typeof this.prisma.user.findMany === 'function') {
+      matches = await this.prisma.user.findMany({
+        where: {
+          email: { equals: email, mode: 'insensitive' },
+          isActive: true,
+        },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          tenantId: true,
+          passwordHash: true,
+        },
+        take: 2,
+      });
+    } else {
+      const single = await this.prisma.user.findFirst({
+        where: { email, isActive: true },
+      });
+      if (single) {
+        matches = [single];
+      }
+    }
 
     // Timing-consistent mitigation against account enumeration
-    if (!user) {
-      this.logger.log(`Password reset requested for non-existent or inactive email: ${email}`);
-      return {
-        success: true,
-        message: 'If an account exists with that email address, password reset instructions have been issued.',
-      };
+    if (matches.length === 0) {
+      const emailHashPrefix = crypto.createHash('sha256').update(email).digest('hex').substring(0, 8);
+      this.logger.log(`Password reset requested for non-existent or inactive email (emailHash=${emailHashPrefix})`);
+      return genericResponse;
     }
+
+    // Multi-tenant safety: never pick an arbitrary tenant account when the same email matches multiple tenants
+    if (matches.length > 1) {
+      const emailHashPrefix = crypto.createHash('sha256').update(email).digest('hex').substring(0, 8);
+      this.logger.warn(
+        `Password reset suppressed due to ambiguous multi-tenant email match (matchCount=${matches.length}, emailHash=${emailHashPrefix})`,
+      );
+      return genericResponse;
+    }
+
+    const user = matches[0];
 
     // Compute cryptographic signature derived from current password hash
     const pwdSig = crypto
@@ -691,17 +779,36 @@ export class AuthService {
       },
     );
 
-    const tokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
+    const tokenHashPrefix = crypto.createHash('sha256').update(resetToken).digest('hex').substring(0, 8);
     this.logger.log(
-      `Password reset token generated for user ${user.id} in tenant ${user.tenantId} (tokenHash prefix: ${tokenHash.substring(0, 8)}..., expires in 15m)`,
+      `Password reset token generated for user ${user.id} in tenant ${user.tenantId} (tokenHash prefix: ${tokenHashPrefix}..., expires in 15m)`,
     );
+
+    if (this.passwordResetEmail) {
+      const deliveryResult = await this.passwordResetEmail.sendPasswordResetEmail({
+        to: user.email,
+        recipientName: user.name,
+        resetToken,
+        userId: user.id,
+        tenantId: user.tenantId,
+        tokenHashPrefix,
+      });
+      if (!deliveryResult.sent) {
+        this.logger.warn(
+          `Password reset email was not delivered (user=${user.id}, tenant=${user.tenantId}, tokenHash=${tokenHashPrefix}, simulated=${deliveryResult.simulated})`,
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      this.logger.error(
+        `PasswordResetEmailService is not configured; cannot deliver reset email (user=${user.id}, tenant=${user.tenantId}, tokenHash=${tokenHashPrefix})`,
+      );
+    }
 
     // Reset token is strictly isolated to internal unit tests; NEVER exposed over HTTP in deployed environments
     const isTest = process.env.NODE_ENV === 'test';
 
     return {
-      success: true,
-      message: 'If an account exists with that email address, password reset instructions have been issued.',
+      ...genericResponse,
       ...(isTest ? { token: resetToken } : {}),
     };
   }
@@ -750,7 +857,7 @@ export class AuthService {
 
     // Hash new password and update user atomically
     const newHash = await bcrypt.hash(dto.newPassword, BCRYPT_ROUNDS);
-    const now = new Date();
+    const now = this.nextRevocationTimestamp(user.tokensValidAfter);
 
     await this.prisma.$transaction(async (tx) => {
       await tx.user.update({
@@ -768,8 +875,9 @@ export class AuthService {
       });
     });
 
-    // Revoke any access tokens in memory registry
+    // Revoke any access tokens in memory registry and clear per-user rotation grace entries
     AuthService.revokeAccessTokensForUser(user.id);
+    this.clearRotatedTokenCacheForUser(user.id);
 
     this.logger.log(
       `Password successfully reset for user ${user.id} in tenant ${user.tenantId}. All active sessions invalidated.`,

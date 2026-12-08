@@ -10,6 +10,7 @@ export interface JwtPayload {
   tenantId: string;
   role: string;
   iat: number;
+  iatMs?: number;
   exp: number;
 }
 
@@ -66,11 +67,18 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('User account is inactive or not found');
     }
 
-    // 2. Validate JWT issuance timestamp against persistent tokensValidAfter
-    if (user.tokensValidAfter && payload.iat) {
-      const validAfterSec = Math.floor(user.tokensValidAfter.getTime() / 1000);
-      if (payload.iat < validAfterSec) {
-        throw new UnauthorizedException('Access token has been revoked due to password change or session termination');
+    // 2. Validate JWT issuance timestamp against persistent tokensValidAfter (millisecond-accurate when iatMs is present; <= fallback closes same-second race for legacy payloads)
+    if (user.tokensValidAfter) {
+      const validAfterMs = user.tokensValidAfter.getTime();
+      if (typeof payload.iatMs === 'number') {
+        if (payload.iatMs < validAfterMs) {
+          throw new UnauthorizedException('Access token has been revoked due to password change or session termination');
+        }
+      } else if (payload.iat) {
+        const validAfterSec = Math.floor(validAfterMs / 1000);
+        if (payload.iat <= validAfterSec) {
+          throw new UnauthorizedException('Access token has been revoked due to password change or session termination');
+        }
       }
     }
 

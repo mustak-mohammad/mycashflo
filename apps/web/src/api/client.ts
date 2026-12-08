@@ -67,14 +67,17 @@ apiClient.interceptors.response.use(
     }
 
     const requestUrl = originalRequest.url || ''
+    const isPublicRecoveryRoute =
+      requestUrl.includes('/auth/forgot-password') || requestUrl.includes('/auth/reset-password')
     const isAuthRoute =
       requestUrl.includes('/auth/login') ||
       requestUrl.includes('/auth/refresh') ||
-      requestUrl.includes('/auth/google')
+      requestUrl.includes('/auth/google') ||
+      isPublicRecoveryRoute
 
     // If 401 happened on an authentication endpoint or request was already retried, do not loop
     if (isAuthRoute || originalRequest._retry) {
-      if (isAuthRoute && !requestUrl.includes('/auth/login')) {
+      if (isAuthRoute && !requestUrl.includes('/auth/login') && !isPublicRecoveryRoute) {
         expireSessionAndPreserveRoute()
       }
       return Promise.reject(error)
