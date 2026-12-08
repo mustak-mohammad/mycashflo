@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { Room, Track, RemoteTrack, RoomEvent } from 'livekit-client'
 import { PageHeader } from '../components/ui/PageHeader'
+import { RecordingAudioPlayer } from '../components/calls/RecordingAudioPlayer'
 import { voiceApi } from '../api/voice'
 import { callsApi } from '../api/calls'
 import { customersApi } from '../api/customers'
@@ -1470,7 +1471,6 @@ export default function VoicePage() {
   }
 
   const currentStepObj = STAGES.find((s) => s.id === currentStage)
-  const token = typeof window !== 'undefined' ? localStorage.getItem('mcf_access_token') || localStorage.getItem('token') || '' : ''
 
   return (
     <div className="p-6 max-w-4xl mx-auto">
@@ -1886,13 +1886,10 @@ export default function VoicePage() {
 
             {(recordingStatus === 'saved' || recordingAvailable) && (
               <div className="mt-2 p-1.5 rounded bg-black/40 border border-slate-700">
-                <audio
-                  controls
+                <RecordingAudioPlayer
+                  callId={sessionId}
                   className="w-full h-8 rounded"
-                  src={callsApi.getRecordingStreamUrl(sessionId, token)}
-                >
-                  Your browser does not support audio playback.
-                </audio>
+                />
               </div>
             )}
 

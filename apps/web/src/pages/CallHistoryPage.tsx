@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react'
 import { PageHeader } from '../components/ui/PageHeader'
+import { RecordingAudioPlayer } from '../components/calls/RecordingAudioPlayer'
 import { useApi } from '../hooks/useApi'
 import { callsApi } from '../api/calls'
 import { invoicesApi } from '../api/invoices'
@@ -59,7 +60,6 @@ export function CallHistoryView({ hideHeader }: { hideHeader?: boolean } = {}) {
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null)
   const [copiedPaymentLinkId, setCopiedPaymentLinkId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const token = localStorage.getItem('mcf_access_token') || localStorage.getItem('token') || ''
   const limit = 20
 
   const fetcher = useCallback(
@@ -359,14 +359,11 @@ export function CallHistoryView({ hideHeader }: { hideHeader?: boolean } = {}) {
 
                               {playingId === c.id && (
                                 <div className="mt-1.5 p-1 rounded bg-black/40 border border-slate-700/60 shadow-lg">
-                                  <audio
-                                    controls
+                                  <RecordingAudioPlayer
+                                    callId={c.id}
                                     autoPlay
                                     className="h-8 w-48 rounded"
-                                    src={callsApi.getRecordingStreamUrl(c.id, token)}
-                                  >
-                                    Your browser does not support audio playback.
-                                  </audio>
+                                  />
                                 </div>
                               )}
                             </div>
@@ -662,13 +659,12 @@ export function CallHistoryView({ hideHeader }: { hideHeader?: boolean } = {}) {
                       <div className="text-[11px] text-slate-400">Available on server</div>
                     </div>
                   </div>
-                  <audio
-                    controls
-                    className="h-8 rounded w-64"
-                    src={callsApi.getRecordingStreamUrl(selectedCallForDetails.id, token)}
-                  >
-                    Your browser does not support audio playback.
-                  </audio>
+                  <div className="w-64">
+                    <RecordingAudioPlayer
+                      callId={selectedCallForDetails.id}
+                      className="h-8 rounded w-64"
+                    />
+                  </div>
                 </div>
               )}
             </div>

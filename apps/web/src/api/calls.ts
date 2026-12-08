@@ -8,6 +8,26 @@ export interface CallListParams {
   customerId?: string
 }
 
+export type PlaybackTicketScope = 'STREAM' | 'DOWNLOAD'
+
+export interface PlaybackTicketResponse {
+  ticket: string | null
+  scope: PlaybackTicketScope
+  isExternal: boolean
+  url: string
+  streamUrl?: string
+  downloadUrl?: string
+  expiresAt: string | null
+  expiresInSeconds: number | null
+  maxRequests: number | null
+}
+
+export interface ResolvedPlaybackTarget {
+  url: string
+  expiresAt: number | null
+  isExternal: boolean
+}
+
 function getApiBaseUrl(): string {
   const envBase = typeof import.meta.env.VITE_API_URL === 'string' ? import.meta.env.VITE_API_URL.trim() : ''
   const rawBase = envBase || client.defaults?.baseURL || '/api'
@@ -20,21 +40,14 @@ function normalizeApiPath(path: string): string {
   return stripped || '/'
 }
 
-function appendTokenQuery(url: string, token?: string): string {
-  if (!token) return url
-  const separator = url.includes('?') ? '&' : '?'
-  return `${url}${separator}token=${encodeURIComponent(token)}`
-}
-
-function resolveApiUrl(path: string, token?: string): string {
+function resolveApiUrl(path: string): string {
   const trimmed = path.trim()
   if (/^https?:\/\//i.test(trimmed)) {
     return trimmed
   }
   const baseUrl = getApiBaseUrl()
   const normalizedPath = normalizeApiPath(trimmed)
-  const fullUrl = normalizedPath === '/' ? baseUrl : `${baseUrl}${normalizedPath}`
-  return appendTokenQuery(fullUrl, token)
+  return normalizedPath === '/' ? baseUrl : `${baseUrl}${normalizedPath}`
 }
 
 function triggerCsvDownload(data: BlobPart, filename: string) {
@@ -61,8 +74,32 @@ export const callsApi = {
     triggerCsvDownload(response.data, `call-history-${new Date().toISOString().slice(0, 10)}.csv`)
   },
 
-  getRecordingStreamUrl: (id: string, token?: string) =>
-    resolveApiUrl(`/calls/${id}/recording/stream`, token),
+  createPlaybackTicket: (id: string, scope: PlaybackTicketScope = 'STREAM') =>
+    client
+      .post<PlaybackTicketResponse>(`/calls/${id}/recording/playback-ticket`, { scope })
+      .then((r) => r.data),
+
+  getRecordingPlaybackUrl: async (
+    id: string,
+    scope: PlaybackTicketScope = 'STREAM',
+  ): Promise<ResolvedPlaybackTarget> => {
+    const data = await callsApi.createPlaybackTicket(id, scope)
+    const rawTarget =
+      data.url ||
+      (scope === 'DOWNLOAD' ? data.downloadUrl : data.streamUrl) ||
+      (data.ticket
+        ? `/calls/${id}/recording/${scope === 'DOWNLOAD' ? 'download' : 'stream'}?ticket=${encodeURIComponent(data.ticket)}`
+        : `/calls/${id}/recording/${scope === 'DOWNLOAD' ? 'download' : 'stream'}`)
+
+    const resolvedUrl = resolveApiUrl(rawTarget)
+    const parsedExpiry = data.expiresAt ? new Date(data.expiresAt).getTime() : null
+
+    return {
+      url: resolvedUrl,
+      expiresAt: parsedExpiry && Number.isFinite(parsedExpiry) ? parsedExpiry : null,
+      isExternal: Boolean(data.isExternal || /^https?:\/\//i.test(rawTarget.trim())),
+    }
+  },
 
   getRecording: (id: string) =>
     client
@@ -108,12 +145,10 @@ export const callsApi = {
             : 'No recording is available for this call.',
       )
     }
-    const token = localStorage.getItem('mcf_access_token') || localStorage.getItem('token') || ''
     // If the endpoint starts with /api/, strip it so client baseURL (/api or VITE_API_URL) does not duplicate /api
     const rawEndpoint = (data.downloadUrl || `/calls/${id}/recording/download`).trim()
-    const downloadEndpoint = /^https?:\/\//i.test(rawEndpoint)
-      ? rawEndpoint
-      : normalizeApiPath(rawEndpoint)
+    const isExternalUrl = /^https?:\/\//i.test(rawEndpoint)
+    const downloadEndpoint = isExternalUrl ? rawEndpoint : normalizeApiPath(rawEndpoint)
 
     const ext = 'webm'
     const filename = `call-recording-${label ?? id}.${ext}`
@@ -133,9 +168,13 @@ export const callsApi = {
         window.URL.revokeObjectURL(url)
       }, 100)
     } catch {
-      // Fallback: direct window open using centralized API base URL
-      const fullUrl = resolveApiUrl(downloadEndpoint, token)
-      window.open(fullUrl, '_blank')
+      // Fallback: external presigned URL directly, or bounded short-lived DOWNLOAD ticket
+      if (isExternalUrl) {
+        window.open(downloadEndpoint, '_blank')
+        return
+      }
+      const target = await callsApi.getRecordingPlaybackUrl(id, 'DOWNLOAD')
+      window.open(target.url, '_blank')
     }
   },
 

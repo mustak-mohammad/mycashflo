@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ToastProvider } from '../store/ToastContext'
 
 const RAILWAY_PROD_API_URL = 'https://mycashflo-api-production.up.railway.app/api'
-const TEST_TOKEN = 'fixture-session-credential'
-const TEST_TOKEN_SPECIAL = 'fixture+cred/1=2'
+const TEST_OPAQUE_TICKET = 'opaque_csprng_ticket_64_chars_0123456789abcdef'
+const TEST_OPAQUE_TICKET_2 = 'opaque_csprng_ticket_refreshed_9876543210fedcba'
 
 async function loadCallsModuleWithApiUrl(viteApiUrl: string | undefined) {
   vi.resetModules()
@@ -25,7 +25,7 @@ async function loadCallsModuleWithApiUrl(viteApiUrl: string | undefined) {
   return { client, callsApi, CallHistoryView }
 }
 
-describe('Frontend API & Recording URL Resolution', () => {
+describe('Frontend Recording Playback Tickets & API URL Resolution', () => {
   let openSpy: ReturnType<typeof vi.spyOn>
   let createObjectURLSpy: ReturnType<typeof vi.spyOn>
   let revokeObjectURLSpy: ReturnType<typeof vi.spyOn>
@@ -57,125 +57,147 @@ describe('Frontend API & Recording URL Resolution', () => {
     localStorage.clear()
   })
 
-  it('uses Railway production VITE_API_URL for stream URLs and Axios baseURL', async () => {
+  it('resolves Railway production VITE_API_URL for opaque STREAM tickets without JWTs or localStorage reads', async () => {
+    // Even if a stored access JWT exists, recording URLs must NEVER embed it
+    localStorage.setItem('mcf_access_token', 'sensitive.jwt.credential')
     const { client, callsApi } = await loadCallsModuleWithApiUrl(RAILWAY_PROD_API_URL)
 
-    expect(client.defaults.baseURL).toBe(RAILWAY_PROD_API_URL)
-    expect(callsApi.getRecordingStreamUrl('call_101', TEST_TOKEN)).toBe(
-      `${RAILWAY_PROD_API_URL}/calls/call_101/recording/stream?token=${encodeURIComponent(TEST_TOKEN)}`,
+    const postSpy = vi.spyOn(client, 'post').mockResolvedValueOnce({
+      data: {
+        ticket: TEST_OPAQUE_TICKET,
+        scope: 'STREAM',
+        isExternal: false,
+        url: `/api/calls/call_101/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        expiresInSeconds: 60,
+        maxRequests: 100,
+      },
+    } as any)
+
+    const result = await callsApi.getRecordingPlaybackUrl('call_101', 'STREAM')
+
+    expect(postSpy).toHaveBeenCalledWith('/calls/call_101/recording/playback-ticket', {
+      scope: 'STREAM',
+    })
+    expect(result.isExternal).toBe(false)
+    expect(result.url).toBe(
+      `${RAILWAY_PROD_API_URL}/calls/call_101/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
     )
-    expect(callsApi.getRecordingStreamUrl('call_101')).toBe(
-      `${RAILWAY_PROD_API_URL}/calls/call_101/recording/stream`,
+    expect(result.url).not.toContain('sensitive.jwt.credential')
+    expect(result.url).not.toContain('token=')
+    expect(result.url).not.toContain('/api/api')
+  })
+
+  it('falls back to /api when VITE_API_URL is unset and normalizes trailing slashes', async () => {
+    const { client, callsApi } = await loadCallsModuleWithApiUrl(undefined)
+    expect(client.defaults.baseURL).toBe('/api')
+
+    vi.spyOn(client, 'post').mockResolvedValueOnce({
+      data: {
+        ticket: TEST_OPAQUE_TICKET,
+        scope: 'STREAM',
+        isExternal: false,
+        url: `/api/calls/call_202/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        expiresInSeconds: 60,
+        maxRequests: 100,
+      },
+    } as any)
+
+    const devTarget = await callsApi.getRecordingPlaybackUrl('call_202', 'STREAM')
+    expect(devTarget.url).toBe(`/api/calls/call_202/recording/stream?ticket=${TEST_OPAQUE_TICKET}`)
+
+    const prodWithSlashes = await loadCallsModuleWithApiUrl(`${RAILWAY_PROD_API_URL}///`)
+    vi.spyOn(prodWithSlashes.client, 'post').mockResolvedValueOnce({
+      data: {
+        ticket: TEST_OPAQUE_TICKET,
+        scope: 'STREAM',
+        isExternal: false,
+        url: `/api/calls/call_202/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        expiresInSeconds: 60,
+        maxRequests: 100,
+      },
+    } as any)
+
+    const prodTarget = await prodWithSlashes.callsApi.getRecordingPlaybackUrl('call_202', 'STREAM')
+    expect(prodTarget.url).toBe(
+      `${RAILWAY_PROD_API_URL}/calls/call_202/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
     )
   })
 
-  it('falls back to /api when VITE_API_URL is unset and preserves Vite dev proxy compatibility', async () => {
-    const { client, callsApi } = await loadCallsModuleWithApiUrl(undefined)
+  it('uses Bearer-authenticated Axios download first, and uses bounded DOWNLOAD ticket only on fallback', async () => {
+    localStorage.setItem('mcf_access_token', 'sensitive.jwt.credential')
+    const { client, callsApi } = await loadCallsModuleWithApiUrl(RAILWAY_PROD_API_URL)
 
-    expect(client.defaults.baseURL).toBe('/api')
-    expect(callsApi.getRecordingStreamUrl('call_202', TEST_TOKEN)).toBe(
-      `/api/calls/call_202/recording/stream?token=${encodeURIComponent(TEST_TOKEN)}`,
-    )
-
-    localStorage.setItem('mcf_access_token', TEST_TOKEN)
+    // 1. Primary download succeeds without calling playback-ticket
     const getSpy = vi.spyOn(client, 'get')
       .mockResolvedValueOnce({
         data: {
           status: 'AVAILABLE',
-          url: '/api/calls/call_202/recording/stream',
-          downloadUrl: '/api/calls/call_202/recording/download',
+          url: '/api/calls/call_303/recording/stream',
+          downloadUrl: '/api/calls/call_303/recording/download',
         },
       } as any)
       .mockResolvedValueOnce({
         data: new Blob(['audio-bytes'], { type: 'audio/webm' }),
         headers: { 'content-type': 'audio/webm' },
       } as any)
-
+    const postSpy = vi.spyOn(client, 'post')
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
 
-    await callsApi.downloadRecording('call_202', 'acme')
+    await callsApi.downloadRecording('call_303', 'acme')
 
-    expect(getSpy).toHaveBeenNthCalledWith(1, '/calls/call_202/recording')
-    expect(getSpy).toHaveBeenNthCalledWith(2, '/calls/call_202/recording/download', {
+    expect(getSpy).toHaveBeenNthCalledWith(2, '/calls/call_303/recording/download', {
       responseType: 'blob',
     })
-    expect(client.getUri({ url: '/calls/call_202/recording/download' })).toBe(
-      '/api/calls/call_202/recording/download',
-    )
+    expect(postSpy).not.toHaveBeenCalled()
     expect(clickSpy).toHaveBeenCalledTimes(1)
-    expect(openSpy).not.toHaveBeenCalled()
     expect(createObjectURLSpy).toHaveBeenCalledTimes(1)
     await waitFor(() => {
       expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:test-recording')
     })
-  })
 
-  it('normalizes trailing slashes in VITE_API_URL for both production and /api bases', async () => {
-    const prodWithSlashes = await loadCallsModuleWithApiUrl(`${RAILWAY_PROD_API_URL}///`)
-    expect(prodWithSlashes.callsApi.getRecordingStreamUrl('call_303', TEST_TOKEN)).toBe(
-      `${RAILWAY_PROD_API_URL}/calls/call_303/recording/stream?token=${encodeURIComponent(TEST_TOKEN)}`,
-    )
-
-    const devWithSlash = await loadCallsModuleWithApiUrl('/api/')
-    expect(devWithSlash.callsApi.getRecordingStreamUrl('call_303')).toBe(
-      '/api/calls/call_303/recording/stream',
-    )
-  })
-
-  it('prevents duplicated /api/api paths in primary download and fallback window.open URLs', async () => {
-    const { client, callsApi } = await loadCallsModuleWithApiUrl(RAILWAY_PROD_API_URL)
-    localStorage.setItem('mcf_access_token', TEST_TOKEN_SPECIAL)
-
-    const getSpy = vi.spyOn(client, 'get')
+    // 2. Fallback download requests a DOWNLOAD ticket and opens opaque ticket URL (no JWT)
+    getSpy.mockReset()
+    getSpy
       .mockResolvedValueOnce({
         data: {
           status: 'AVAILABLE',
-          downloadUrl: '/api/calls/call_404/recording/download',
+          downloadUrl: '/api/calls/call_303/recording/download',
         },
       } as any)
       .mockRejectedValueOnce(new Error('Blob download blocked'))
 
-    await callsApi.downloadRecording('call_404', 'acme')
+    postSpy.mockResolvedValueOnce({
+      data: {
+        ticket: TEST_OPAQUE_TICKET,
+        scope: 'DOWNLOAD',
+        isExternal: false,
+        url: `/api/calls/call_303/recording/download?ticket=${TEST_OPAQUE_TICKET}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        expiresInSeconds: 60,
+        maxRequests: 5,
+      },
+    } as any)
 
-    expect(getSpy).toHaveBeenNthCalledWith(2, '/calls/call_404/recording/download', {
-      responseType: 'blob',
+    await callsApi.downloadRecording('call_303', 'acme')
+
+    expect(postSpy).toHaveBeenCalledWith('/calls/call_303/recording/playback-ticket', {
+      scope: 'DOWNLOAD',
     })
-    expect(client.getUri({ url: '/calls/call_404/recording/download' })).toBe(
-      `${RAILWAY_PROD_API_URL}/calls/call_404/recording/download`,
-    )
     expect(openSpy).toHaveBeenCalledWith(
-      `${RAILWAY_PROD_API_URL}/calls/call_404/recording/download?token=${encodeURIComponent(TEST_TOKEN_SPECIAL)}`,
+      `${RAILWAY_PROD_API_URL}/calls/call_303/recording/download?ticket=${TEST_OPAQUE_TICKET}`,
       '_blank',
     )
-    expect(openSpy.mock.calls[0]?.[0]).not.toContain('/api/api')
+    expect(openSpy.mock.calls[0]?.[0]).not.toContain('sensitive.jwt.credential')
+    expect(openSpy.mock.calls[0]?.[0]).not.toContain('token=')
   })
 
-  it('uses fallback recording download URL cleanly with dev proxy /api and default download path', async () => {
-    const { client, callsApi } = await loadCallsModuleWithApiUrl(undefined)
-    localStorage.setItem('mcf_access_token', TEST_TOKEN)
-
-    vi.spyOn(client, 'get')
-      .mockResolvedValueOnce({
-        data: {
-          status: 'AVAILABLE',
-          url: '/api/calls/call_505/recording/stream',
-        },
-      } as any)
-      .mockRejectedValueOnce(new Error('Network error'))
-
-    await callsApi.downloadRecording('call_505')
-
-    expect(openSpy).toHaveBeenCalledWith(
-      `/api/calls/call_505/recording/download?token=${encodeURIComponent(TEST_TOKEN)}`,
-      '_blank',
-    )
-    expect(openSpy.mock.calls[0]?.[0]).not.toContain('/api/api')
-  })
-
-  it('leaves external absolute recording URLs unchanged and never appends access tokens', async () => {
+  it('leaves external presigned recording URLs unchanged without minting local tickets or appending tokens', async () => {
+    localStorage.setItem('mcf_access_token', 'sensitive.jwt.credential')
     const { client, callsApi } = await loadCallsModuleWithApiUrl(RAILWAY_PROD_API_URL)
-    localStorage.setItem('mcf_access_token', TEST_TOKEN)
-    const externalSignedUrl = 'https://cdn.example-storage.test/recordings/call_606.webm?X-Amz-Signature=sig123'
+    const externalSignedUrl = 'https://cdn.example-storage.test/recordings/call_404.webm?X-Amz-Signature=sig123'
 
     const getSpy = vi.spyOn(client, 'get')
       .mockResolvedValueOnce({
@@ -185,23 +207,34 @@ describe('Frontend API & Recording URL Resolution', () => {
         },
       } as any)
       .mockRejectedValueOnce(new Error('CORS on third-party storage'))
+    const postSpy = vi.spyOn(client, 'post')
 
-    await callsApi.downloadRecording('call_606')
+    await callsApi.downloadRecording('call_404')
 
-    expect(getSpy).toHaveBeenNthCalledWith(2, externalSignedUrl, {
-      responseType: 'blob',
-    })
+    expect(postSpy).not.toHaveBeenCalled()
+    expect(getSpy).toHaveBeenNthCalledWith(2, externalSignedUrl, { responseType: 'blob' })
     expect(openSpy).toHaveBeenCalledWith(externalSignedUrl, '_blank')
-    const openedUrl = String(openSpy.mock.calls[0]?.[0] ?? '')
-    expect(openedUrl).not.toContain(RAILWAY_PROD_API_URL)
-    expect(openedUrl).not.toContain('/api')
-    expect(openedUrl).not.toContain('token=')
-    expect(openedUrl).not.toContain(TEST_TOKEN)
+
+    postSpy.mockResolvedValueOnce({
+      data: {
+        ticket: null,
+        scope: 'STREAM',
+        isExternal: true,
+        url: externalSignedUrl,
+        expiresAt: null,
+        expiresInSeconds: null,
+        maxRequests: null,
+      },
+    } as any)
+    const streamTarget = await callsApi.getRecordingPlaybackUrl('call_404', 'STREAM')
+    expect(streamTarget.isExternal).toBe(true)
+    expect(streamTarget.url).toBe(externalSignedUrl)
+    expect(streamTarget.url).not.toContain('token=')
   })
 
-  it('renders CallHistoryView inline and modal <audio> elements with the resolved Railway stream URL', async () => {
+  it('fetches STREAM tickets on demand in CallHistoryView, preserves currentTime on refresh, and caps retries', async () => {
+    localStorage.setItem('mcf_access_token', 'sensitive.jwt.credential')
     const { client, CallHistoryView } = await loadCallsModuleWithApiUrl(RAILWAY_PROD_API_URL)
-    localStorage.setItem('mcf_access_token', TEST_TOKEN)
 
     vi.spyOn(client, 'get').mockResolvedValue({
       data: {
@@ -222,6 +255,41 @@ describe('Frontend API & Recording URL Resolution', () => {
       },
     } as any)
 
+    const postSpy = vi.spyOn(client, 'post')
+      .mockResolvedValueOnce({
+        data: {
+          ticket: TEST_OPAQUE_TICKET,
+          scope: 'STREAM',
+          isExternal: false,
+          url: `/api/calls/call_707/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresInSeconds: 60,
+          maxRequests: 100,
+        },
+      } as any)
+      .mockResolvedValueOnce({
+        data: {
+          ticket: TEST_OPAQUE_TICKET_2,
+          scope: 'STREAM',
+          isExternal: false,
+          url: `/api/calls/call_707/recording/stream?ticket=${TEST_OPAQUE_TICKET_2}`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresInSeconds: 60,
+          maxRequests: 100,
+        },
+      } as any)
+      .mockResolvedValueOnce({
+        data: {
+          ticket: 'opaque_third_ticket',
+          scope: 'STREAM',
+          isExternal: false,
+          url: `/api/calls/call_707/recording/stream?ticket=opaque_third_ticket`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresInSeconds: 60,
+          maxRequests: 100,
+        },
+      } as any)
+
     const user = userEvent.setup()
     const { container } = render(
       <ToastProvider>
@@ -233,22 +301,47 @@ describe('Frontend API & Recording URL Resolution', () => {
       expect(screen.getByText('Acme Traders')).toBeInTheDocument()
     })
 
-    const expectedStreamSrc = `${RAILWAY_PROD_API_URL}/calls/call_707/recording/stream?token=${encodeURIComponent(TEST_TOKEN)}`
+    // On-demand rule: ZERO playback-ticket calls when table loads!
+    expect(postSpy).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole('button', { name: /play/i }))
+
     await waitFor(() => {
       const audioEl = container.querySelector('audio')
       expect(audioEl).not.toBeNull()
-      expect(audioEl?.getAttribute('src')).toBe(expectedStreamSrc)
+      expect(audioEl?.getAttribute('src')).toBe(
+        `${RAILWAY_PROD_API_URL}/calls/call_707/recording/stream?ticket=${TEST_OPAQUE_TICKET}`,
+      )
+      expect(audioEl?.getAttribute('src')).not.toContain('sensitive.jwt.credential')
     })
 
-    await user.click(screen.getByRole('button', { name: /call details/i }))
+    expect(postSpy).toHaveBeenCalledTimes(1)
+
+    // Simulate seek position + expired ticket error -> refreshes ticket and restores currentTime
+    const audioEl = container.querySelector('audio') as HTMLAudioElement
+    Object.defineProperty(audioEl, 'currentTime', { writable: true, configurable: true, value: 42.5 })
+    Object.defineProperty(audioEl, 'play', { writable: true, configurable: true, value: vi.fn().mockResolvedValue(undefined) })
+
+    fireEvent.error(audioEl)
+
     await waitFor(() => {
-      const audioEls = Array.from(container.querySelectorAll('audio'))
-      expect(audioEls.length).toBeGreaterThanOrEqual(2)
-      audioEls.forEach((audioEl) => {
-        expect(audioEl.getAttribute('src')).toBe(expectedStreamSrc)
-      })
+      expect(postSpy).toHaveBeenCalledTimes(2)
+      expect(audioEl.getAttribute('src')).toBe(
+        `${RAILWAY_PROD_API_URL}/calls/call_707/recording/stream?ticket=${TEST_OPAQUE_TICKET_2}`,
+      )
     })
+
+    fireEvent.loadedMetadata(audioEl)
+    expect(audioEl.currentTime).toBe(42.5)
+
+    // Retry limit check: 2nd error retries once more, 3rd consecutive error stops without infinite loop
+    fireEvent.error(audioEl)
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3))
+
+    fireEvent.error(audioEl)
+    await waitFor(() => {
+      expect(screen.getByText(/Playback session expired or unavailable/i)).toBeInTheDocument()
+    })
+    expect(postSpy).toHaveBeenCalledTimes(3)
   })
 })

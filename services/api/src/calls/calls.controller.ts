@@ -20,17 +20,25 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { PlaybackTicketScope } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { Throttle } from '../common/rate-limit.guard.js';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import {
   CallsService,
   CallQueryDto,
   CreateCallDto,
+  CreatePlaybackTicketDto,
   UpdateCallDto,
   InitiateOutboundCallDto,
   UpdateCallOutcomeDto,
 } from './calls.service.js';
+import {
+  BearerOnlyJwtGuard,
+  RecordingAccessGuard,
+  RecordingScope,
+} from './recording-access.guard.js';
 import type { Response } from 'express';
 
 @ApiTags('calls')
@@ -115,9 +123,110 @@ export class CallsController {
     return this.callsService.saveRecording(id, user, buffer, mimeType);
   }
 
+  @Post(':id/recording/playback-ticket')
+  @ApiBearerAuth()
+  @UseGuards(BearerOnlyJwtGuard)
+  @Throttle({ limit: 30, ttlSeconds: 60 })
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Issue a short-lived opaque playback/download ticket for a call recording' })
+  createPlaybackTicket(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: CreatePlaybackTicketDto,
+  ) {
+    return this.callsService.issuePlaybackTicket(
+      id,
+      user,
+      dto?.scope ?? PlaybackTicketScope.STREAM,
+    );
+  }
+
+  private applyPrivateNoCacheHeaders(res: Response, extraHeaders?: Record<string, string | number>) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        res.setHeader(key, value);
+      }
+    }
+  }
+
+  private streamAudioWithStrictRange(
+    req: any,
+    res: Response,
+    filePath: string,
+    mimeType: string,
+    fileSize: number,
+    extraHeaders?: Record<string, string | number>,
+  ) {
+    const rawRange = req?.headers?.range;
+    const baseHeaders: Record<string, string | number> = {
+      'Accept-Ranges': 'bytes',
+      'Content-Type': mimeType,
+      'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+      'Pragma': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      ...(extraHeaders ?? {}),
+    };
+
+    if (rawRange !== undefined) {
+      if (typeof rawRange !== 'string') {
+        this.applyPrivateNoCacheHeaders(res, {
+          ...extraHeaders,
+          'Content-Range': `bytes */${fileSize}`,
+        });
+        return res.status(416).end();
+      }
+
+      const trimmedRange = rawRange.trim();
+      const match = /^bytes=(\d+)-(\d*)$/i.exec(trimmedRange);
+      if (!match || fileSize <= 0) {
+        this.applyPrivateNoCacheHeaders(res, {
+          ...extraHeaders,
+          'Content-Range': `bytes */${fileSize}`,
+        });
+        return res.status(416).end();
+      }
+
+      const start = Number(match[1]);
+      const end = match[2] !== '' ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start >= fileSize ||
+        end < start
+      ) {
+        this.applyPrivateNoCacheHeaders(res, {
+          ...extraHeaders,
+          'Content-Range': `bytes */${fileSize}`,
+        });
+        return res.status(416).end();
+      }
+
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Content-Length': chunkSize,
+      });
+
+      return fs.createReadStream(filePath, { start, end }).pipe(res);
+    }
+
+    res.writeHead(200, {
+      ...baseHeaders,
+      'Content-Length': fileSize,
+    });
+    return fs.createReadStream(filePath).pipe(res);
+  }
+
   @Get(':id/recording/stream')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(RecordingAccessGuard)
+  @RecordingScope(PlaybackTicketScope.STREAM)
   @ApiOperation({ summary: 'Stream call audio with HTTP 206 Partial Content range support' })
   async streamRecording(
     @CurrentUser() user: AuthUser,
@@ -129,6 +238,7 @@ export class CallsController {
     if (!fileInfo) {
       const rec = await this.callsService.resolveRecording(id, user);
       if (rec.status === 'AVAILABLE' && rec.url && !rec.url.includes('/recording/stream')) {
+        this.applyPrivateNoCacheHeaders(res);
         return res.redirect(rec.url);
       }
       throw new NotFoundException('No recording audio file found for this call');
@@ -136,53 +246,25 @@ export class CallsController {
 
     const { filePath, mimeType } = fileInfo;
     const stat = await fs.promises.stat(filePath);
-    const fileSize = stat.size;
-    const range = req.headers.range;
-
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-
-      if (start >= fileSize) {
-        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
-        return res.end();
-      }
-
-      const chunksize = end - start + 1;
-      const fileStream = fs.createReadStream(filePath, { start, end });
-
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
-        'Content-Type': mimeType,
-      });
-
-      return fileStream.pipe(res);
-    } else {
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': mimeType,
-        'Accept-Ranges': 'bytes',
-      });
-      return fs.createReadStream(filePath).pipe(res);
-    }
+    return this.streamAudioWithStrictRange(req, res, filePath, mimeType, stat.size);
   }
 
   @Get(':id/recording/download')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Download call audio file with attachment header' })
+  @UseGuards(RecordingAccessGuard)
+  @RecordingScope(PlaybackTicketScope.DOWNLOAD)
+  @ApiOperation({ summary: 'Download call audio file with attachment header and Range support' })
   async downloadRecording(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
+    @Req() req: any,
     @Res() res: Response,
   ) {
     const fileInfo = await this.callsService.getRecordingFilePath(id, user);
     if (!fileInfo) {
       const rec = await this.callsService.resolveRecording(id, user);
       if (rec.status === 'AVAILABLE' && rec.url && !rec.url.includes('/recording/stream')) {
+        this.applyPrivateNoCacheHeaders(res);
         return res.redirect(rec.url);
       }
       throw new NotFoundException('No recording audio file available for download');
@@ -194,10 +276,9 @@ export class CallsController {
     const ext = path.extname(filePath) || '.webm';
     const filename = `recording-${custLabel}-${id.slice(0, 8)}${ext}`;
 
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return fs.createReadStream(filePath).pipe(res);
+    return this.streamAudioWithStrictRange(req, res, filePath, mimeType, stat.size, {
+      'Content-Disposition': `attachment; filename="${filename}"`,
+    });
   }
 
 

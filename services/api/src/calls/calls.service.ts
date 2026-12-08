@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, UnauthorizedException, Optional, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -24,7 +25,12 @@ import {
 import { IsOptional, IsEnum, IsString, IsNumber, IsObject } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { CallOutcome } from '@prisma/client';
+import { CallOutcome, PlaybackTicketScope } from '@prisma/client';
+
+export const PLAYBACK_TICKET_TTL_SECONDS = 60;
+export const STREAM_TICKET_MAX_REQUESTS = 100;
+export const DOWNLOAD_TICKET_MAX_REQUESTS = 5;
+const JWT_SHAPE_REGEX = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export class CallQueryDto {
   @ApiPropertyOptional({ default: 1 })
@@ -204,6 +210,13 @@ export class UpdateCallOutcomeDto {
   @IsOptional()
   @IsString()
   notes?: string;
+}
+
+export class CreatePlaybackTicketDto {
+  @ApiPropertyOptional({ enum: PlaybackTicketScope, default: PlaybackTicketScope.STREAM })
+  @IsOptional()
+  @IsEnum(PlaybackTicketScope)
+  scope?: PlaybackTicketScope = PlaybackTicketScope.STREAM;
 }
 
 @Injectable()
@@ -924,8 +937,8 @@ export class CallsService {
       return {
         status: 'AVAILABLE' as const,
         url: result.url,
-        streamUrl: `/api/calls/${id}/recording/stream`,
-        downloadUrl: `/api/calls/${id}/recording/download`,
+        streamUrl: `/api/calls/${cleanId}/recording/stream`,
+        downloadUrl: `/api/calls/${cleanId}/recording/download`,
       };
     }
     if (result.status === 'FAILED') {
@@ -936,6 +949,210 @@ export class CallsService {
       return { status: 'FAILED' as const };
     }
     return { status: 'PROCESSING' as const };
+  }
+
+  private hashPlaybackTicket(rawTicket: string): string {
+    return crypto.createHash('sha256').update(rawTicket).digest('hex');
+  }
+
+  /**
+   * Issue a short-lived, opaque, recording- and tenant-bound playback ticket
+   * after full Bearer JWT authentication and customer/AGENT authorization.
+   */
+  async issuePlaybackTicket(
+    id: string,
+    user: AuthUser,
+    scope: PlaybackTicketScope = PlaybackTicketScope.STREAM,
+  ) {
+    const cleanId = this.requireValidSessionId(id);
+    const fileInfo = await this.getRecordingFilePath(cleanId, user);
+
+    if (!fileInfo) {
+      const rec = await this.resolveRecording(cleanId, user);
+      if (rec.status === 'AVAILABLE' && rec.url && !rec.url.includes('/recording/stream')) {
+        return {
+          ticket: null,
+          scope,
+          isExternal: true,
+          url: rec.url,
+          streamUrl: rec.url,
+          downloadUrl: rec.url,
+          expiresAt: null,
+          expiresInSeconds: null,
+          maxRequests: null,
+        };
+      }
+      throw new NotFoundException('No available recording found for this call');
+    }
+
+    const rawTicket = crypto.randomBytes(32).toString('base64url');
+    const ticketHash = this.hashPlaybackTicket(rawTicket);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + PLAYBACK_TICKET_TTL_SECONDS * 1000);
+    const maxRequests =
+      scope === PlaybackTicketScope.DOWNLOAD
+        ? DOWNLOAD_TICKET_MAX_REQUESTS
+        : STREAM_TICKET_MAX_REQUESTS;
+
+    await this.prisma.recordingPlaybackTicket.create({
+      data: {
+        ticketHash,
+        tenantId: user.tenantId,
+        callSessionId: cleanId,
+        userId: user.userId,
+        scope,
+        maxRequests,
+        expiresAt,
+      },
+    });
+
+    // Opportunistically prune tickets expired >24h ago so the table stays bounded
+    if (typeof this.prisma.recordingPlaybackTicket?.deleteMany === 'function') {
+      try {
+        const pruneCutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+        await this.prisma.recordingPlaybackTicket.deleteMany({
+          where: { expiresAt: { lt: pruneCutoff } },
+        });
+      } catch {
+        // Non-fatal cleanup
+      }
+    }
+
+    const encodedTicket = encodeURIComponent(rawTicket);
+    const routeSegment = scope === PlaybackTicketScope.DOWNLOAD ? 'download' : 'stream';
+    const scopedUrl = `/api/calls/${cleanId}/recording/${routeSegment}?ticket=${encodedTicket}`;
+
+    return {
+      ticket: rawTicket,
+      scope,
+      isExternal: false,
+      url: scopedUrl,
+      ...(scope === PlaybackTicketScope.STREAM
+        ? { streamUrl: scopedUrl }
+        : { downloadUrl: scopedUrl }),
+      expiresAt: expiresAt.toISOString(),
+      expiresInSeconds: PLAYBACK_TICKET_TTL_SECONDS,
+      maxRequests,
+    };
+  }
+
+  /**
+   * Validate an opaque playback ticket, re-check user/tenant/AGENT authorization,
+   * and atomically increment its request counter.
+   */
+  async validatePlaybackTicket(
+    id: string,
+    rawTicket: string,
+    expectedScope: PlaybackTicketScope,
+  ): Promise<AuthUser> {
+    const cleanId = this.requireValidSessionId(id);
+    if (typeof rawTicket !== 'string') {
+      throw new UnauthorizedException('Invalid playback ticket');
+    }
+
+    const trimmed = rawTicket.trim();
+    if (!trimmed || trimmed.length > 512 || /\s/.test(trimmed)) {
+      throw new UnauthorizedException('Invalid playback ticket');
+    }
+
+    // Explicitly reject JWT-shaped credentials supplied as playback tickets
+    if (JWT_SHAPE_REGEX.test(trimmed) || trimmed.startsWith('eyJ')) {
+      throw new UnauthorizedException(
+        'Invalid playback ticket format: JWT access tokens are not accepted as tickets',
+      );
+    }
+
+    const ticketHash = this.hashPlaybackTicket(trimmed);
+    const ticket = await this.prisma.recordingPlaybackTicket.findUnique({
+      where: { ticketHash },
+      include: {
+        user: {
+          select: {
+            id: true,
+            role: true,
+            tenantId: true,
+            isActive: true,
+            tokensValidAfter: true,
+          },
+        },
+      },
+    });
+
+    if (!ticket) {
+      throw new UnauthorizedException('Invalid or unknown playback ticket');
+    }
+
+    if (ticket.callSessionId !== cleanId) {
+      throw new ForbiddenException('Access denied: Playback ticket is bound to another recording');
+    }
+
+    if (ticket.scope !== expectedScope) {
+      throw new ForbiddenException('Access denied: Playback ticket scope mismatch');
+    }
+
+    const now = new Date();
+    if (ticket.revokedAt) {
+      throw new UnauthorizedException('Playback ticket has been revoked');
+    }
+
+    if (ticket.expiresAt.getTime() <= now.getTime()) {
+      throw new UnauthorizedException('Playback ticket expired');
+    }
+
+    if (!ticket.user || !ticket.user.isActive || ticket.user.tenantId !== ticket.tenantId) {
+      throw new UnauthorizedException('User account is inactive or unauthorized');
+    }
+
+    if (
+      ticket.user.tokensValidAfter &&
+      ticket.createdAt.getTime() < ticket.user.tokensValidAfter.getTime()
+    ) {
+      throw new UnauthorizedException('Playback ticket invalidated by recent session or password change');
+    }
+
+    const authUser: AuthUser = {
+      userId: ticket.user.id,
+      tenantId: ticket.tenantId,
+      role: ticket.user.role,
+    };
+
+    const call = await this.prisma.callSession.findFirst({
+      where: { id: cleanId, tenantId: ticket.tenantId },
+      select: { id: true, tenantId: true, customerId: true },
+    });
+    if (!call) {
+      throw new NotFoundException('Call session not found');
+    }
+
+    await this.assertAgentCallAccess(authUser, call);
+
+    const scopeLimit =
+      expectedScope === PlaybackTicketScope.DOWNLOAD
+        ? DOWNLOAD_TICKET_MAX_REQUESTS
+        : STREAM_TICKET_MAX_REQUESTS;
+    const maxAllowed = Math.min(ticket.maxRequests, scopeLimit);
+
+    const claimed = await this.prisma.recordingPlaybackTicket.updateMany({
+      where: {
+        id: ticket.id,
+        callSessionId: cleanId,
+        tenantId: ticket.tenantId,
+        scope: expectedScope,
+        revokedAt: null,
+        expiresAt: { gt: now },
+        requestCount: { lt: maxAllowed },
+      },
+      data: {
+        requestCount: { increment: 1 },
+        lastUsedAt: now,
+      },
+    });
+
+    if (!claimed || claimed.count === 0) {
+      throw new UnauthorizedException('Playback ticket expired or request limit exceeded');
+    }
+
+    return authUser;
   }
 
 

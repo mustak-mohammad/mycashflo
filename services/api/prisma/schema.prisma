@@ -37,6 +37,7 @@ model Tenant {
   paymentRefunds           PaymentRefund[]
   paymentOrderIntents      PaymentOrderIntent[]
   notificationOutbox       NotificationOutbox[]
+  recordingPlaybackTickets RecordingPlaybackTicket[]
 }
 
 // ── Users ─────────────────────────────────────────────────────────────────────
@@ -56,8 +57,9 @@ model User {
   collectionCases CollectionCase[]
   followUpTasks   FollowUpTask[]
   callSessions    CallSession[]
-  auditLogs       AuditLog[]
-  createdPrompts  VoicePrompt[]
+  auditLogs                AuditLog[]
+  createdPrompts           VoicePrompt[]
+  recordingPlaybackTickets RecordingPlaybackTicket[]
 
   @@unique([email, tenantId])
   @@index([tenantId])
@@ -395,10 +397,39 @@ model CallSession {
   agent                    User                      @relation(fields: [userId], references: [id])
   collectionCase           CollectionCase?           @relation(fields: [collectionCaseId], references: [id])
   documentDeliveryRequests DocumentDeliveryRequest[]
+  recordingPlaybackTickets RecordingPlaybackTicket[]
 
   @@index([tenantId])
   @@index([customerId])
   @@index([userId])
+}
+
+enum PlaybackTicketScope {
+  STREAM
+  DOWNLOAD
+}
+
+model RecordingPlaybackTicket {
+  id            String              @id @default(cuid())
+  ticketHash    String              @unique
+  tenantId      String
+  callSessionId String
+  userId        String
+  scope         PlaybackTicketScope
+  requestCount  Int                 @default(0)
+  maxRequests   Int
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  lastUsedAt    DateTime?
+  createdAt     DateTime            @default(now())
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  callSession CallSession @relation(fields: [callSessionId], references: [id], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, callSessionId])
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 enum CallOutcome {
