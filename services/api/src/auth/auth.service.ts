@@ -13,13 +13,47 @@ import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { UserRole } from '@prisma/client';
 import type { LoginDto } from './dto/login.dto.js';
 import type { GoogleAuthDto } from './dto/google-auth.dto.js';
 import type { ChangePasswordDto } from './dto/change-password.dto.js';
+import type { RegisterDto } from './dto/register.dto.js';
+import type { VerifyEmailDto } from './dto/verify-email.dto.js';
+import type { ResendVerificationDto } from './dto/resend-verification.dto.js';
+import type { AcceptInvitationDto } from './dto/accept-invitation.dto.js';
 import { assertStrongPassword } from '../common/password-policy.js';
+import { AuthEmailService } from './auth-email.service.js';
 import { PasswordResetEmailService } from './password-reset-email.service.js';
 
 const BCRYPT_ROUNDS = 12;
+const VERIFICATION_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const RESEND_VERIFICATION_COOLDOWN_MS = 60 * 1000; // 60 seconds per-account cooldown
+const PENDING_SIGNUP_AUDIT_ACTIONS = [
+  'auth.workspace_registered',
+  'auth.verification_reissued',
+  'auth.workspace_reregistered',
+];
+const PROTECTED_TENANT_RELATION_KEYS = [
+  'customers',
+  'invoices',
+  'payments',
+  'paymentRefunds',
+  'paymentOrderIntents',
+  'collectionCases',
+  'followUpTasks',
+  'callSessions',
+  'recordingPlaybackTickets',
+  'notifications',
+  'notificationOutbox',
+  'integrationCfgs',
+  'actionProposals',
+  'voicePrompts',
+  'documentDeliveryRequests',
+  'deliveryAttempts',
+  'workspaceInvitations',
+] as const;
+
+class RegistrationConflictAbort extends Error {}
 
 @Injectable()
 export class AuthService {
@@ -71,7 +105,37 @@ export class AuthService {
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
     @Optional() private readonly passwordResetEmail?: PasswordResetEmailService,
+    @Optional() private readonly authEmail?: AuthEmailService,
   ) {}
+
+  private get mailService(): AuthEmailService | undefined {
+    return this.authEmail ?? this.passwordResetEmail;
+  }
+
+  private normalizeEmail(email: string): string {
+    return email.trim().toLowerCase();
+  }
+
+  private generateOpaqueToken(): { rawToken: string; tokenHash: string; tokenHashPrefix: string } {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = this.hashToken(rawToken);
+    return {
+      rawToken,
+      tokenHash,
+      tokenHashPrefix: tokenHash.substring(0, 8),
+    };
+  }
+
+  private buildWorkspaceSlug(companyName: string): string {
+    const base = companyName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    const suffix = crypto.randomBytes(4).toString('hex');
+    return `${base || 'workspace'}-${suffix}`;
+  }
 
   private nextRevocationTimestamp(existingValidAfter?: Date | null): Date {
     const existingMs = existingValidAfter ? existingValidAfter.getTime() : 0;
@@ -92,37 +156,148 @@ export class AuthService {
     }
   }
 
+  private isPrismaErrorCode(err: unknown, code: 'P2002' | 'P2025' | 'P2003'): boolean {
+    return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === code;
+  }
+
+  private extractUniqueConstraintTargets(err: unknown): string[] {
+    if (!this.isPrismaErrorCode(err, 'P2002')) return [];
+    const anyErr = err as {
+      meta?: {
+        target?: unknown;
+        constraint?: unknown;
+        driverAdapterError?: { cause?: { constraint?: { fields?: unknown; index?: unknown } } };
+      };
+    };
+    const rawTargets: unknown[] = [];
+    if (Array.isArray(anyErr.meta?.target)) rawTargets.push(...anyErr.meta.target);
+    else if (typeof anyErr.meta?.target === 'string') rawTargets.push(anyErr.meta.target);
+    if (typeof anyErr.meta?.constraint === 'string') rawTargets.push(anyErr.meta.constraint);
+    const daConstraint = anyErr.meta?.driverAdapterError?.cause?.constraint;
+    if (Array.isArray(daConstraint?.fields)) rawTargets.push(...daConstraint.fields);
+    if (typeof daConstraint?.index === 'string') rawTargets.push(daConstraint.index);
+
+    return rawTargets.map((t) => String(t).toLowerCase());
+  }
+
+  private isEmailUniqueConstraintError(err: unknown): boolean {
+    if (!this.isPrismaErrorCode(err, 'P2002')) return false;
+    const targets = this.extractUniqueConstraintTargets(err);
+    if (
+      targets.some(
+        (t) =>
+          t === 'email' ||
+          t === 'user_email_key' ||
+          t === 'user_email_normalized_unique_idx',
+      )
+    ) {
+      return true;
+    }
+    const rawMsg = (err as { message?: unknown })?.message;
+    const msg = typeof rawMsg === 'string' ? rawMsg.toLowerCase() : '';
+    return msg.includes('user_email_key') || msg.includes('user_email_normalized_unique_idx');
+  }
+
+  private isSlugUniqueConstraintError(err: unknown): boolean {
+    if (!this.isPrismaErrorCode(err, 'P2002')) return false;
+    const targets = this.extractUniqueConstraintTargets(err);
+    if (targets.some((t) => t === 'slug' || t === 'tenant_slug_key')) {
+      return true;
+    }
+    const rawMsg = (err as { message?: unknown })?.message;
+    const msg = typeof rawMsg === 'string' ? rawMsg.toLowerCase() : '';
+    return msg.includes('tenant_slug_key');
+  }
+
+  private async hasProtectedTenantData(
+    tx: any,
+    tenantId: string,
+    userId: string,
+    counts: Record<string, number> | undefined,
+  ): Promise<boolean> {
+    if (!counts) return true;
+    if (Number(counts.users ?? 0) !== 1) return true;
+    for (const key of PROTECTED_TENANT_RELATION_KEYS) {
+      if (Number(counts[key] ?? 0) > 0) return true;
+    }
+
+    if (tx.paymentPromise?.count) {
+      const promisesCount = await tx.paymentPromise.count({ where: { tenantId } });
+      if (promisesCount > 0) return true;
+    }
+
+    if (tx.refreshToken?.count) {
+      const refreshCount = await tx.refreshToken.count({ where: { userId } });
+      if (refreshCount > 0) return true;
+    }
+
+    if (tx.auditLog?.count) {
+      const nonSignupAuditCount = await tx.auditLog.count({
+        where: {
+          tenantId,
+          action: { notIn: PENDING_SIGNUP_AUDIT_ACTIONS },
+        },
+      });
+      if (nonSignupAuditCount > 0) return true;
+    }
+
+    return false;
+  }
+
   // ── Login ──────────────────────────────────────────────────────────────────
   async login(dto: LoginDto) {
-    const cleanEmail = dto.email.trim().toLowerCase();
+    const cleanEmail = this.normalizeEmail(dto.email);
 
-    // Email addresses are tenant-scoped, so the same email can legitimately
-    // belong to more than one tenant. Check each active account's hash rather
-    // than authenticating whichever database row happens to be returned first.
     const candidates = await this.prisma.user.findMany({
       where: {
         email: { equals: cleanEmail, mode: 'insensitive' },
-        isActive: true,
       },
-      include: { tenant: true },
+      include: {
+        tenant: true,
+        emailVerificationTokens: {
+          where: { usedAt: null },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { id: true, usedAt: true },
+        },
+      },
     });
 
     if (candidates.length === 0) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    let user = null as (typeof candidates)[number] | null;
+    let matchedCandidate = null as (typeof candidates)[number] | null;
     for (const candidate of candidates) {
       if (await bcrypt.compare(dto.password, candidate.passwordHash)) {
-        user = candidate;
+        matchedCandidate = candidate;
         break;
       }
     }
 
-    if (!user) {
+    if (!matchedCandidate) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
+    const hasPendingVerificationHistory =
+      Array.isArray((matchedCandidate as any).emailVerificationTokens) &&
+      (matchedCandidate as any).emailVerificationTokens.some((t: any) => t.usedAt === null);
+
+    // Only pending self-service signups (inactive, unverified, with unused verification history) get verification guidance
+    if (
+      !matchedCandidate.isActive &&
+      matchedCandidate.emailVerifiedAt === null &&
+      hasPendingVerificationHistory
+    ) {
+      throw new UnauthorizedException('Email verification required before signing in');
+    }
+
+    // Legacy deactivated accounts and any other inactive/unverified state receive a generic rejection without offering verification
+    if (!matchedCandidate.isActive || matchedCandidate.emailVerifiedAt === null) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const user = matchedCandidate;
     const tokens = await this.issueTokens(user.id, user.tenantId, user.role, user.tokensValidAfter);
 
     this.logger.log(`User ${user.email} logged in (tenant: ${user.tenantId})`);
@@ -285,144 +460,557 @@ export class AuthService {
     };
   }
 
-  // ── Google Sign In / Sign Up ───────────────────────────────────────────────
-  async googleAuth(dto: GoogleAuthDto) {
-    let email: string;
-    let name: string;
+  // ── Google Sign In / Sign Up (Disabled Legacy Bypass) ──────────────────────
+  async googleAuth(_dto: GoogleAuthDto) {
+    this.logger.warn('Blocked attempt to use disabled legacy /auth/google authentication endpoint');
+    throw new UnauthorizedException(
+      'Google authentication is disabled. Please sign in with your work email and password or register with email verification.',
+    );
+  }
 
-    const rawToken = (dto.idToken || '').trim();
-    if (!rawToken) {
-      throw new UnauthorizedException('Google ID token is required');
+  // ── Public Self-Service Workspace Signup ───────────────────────────────────
+  async register(dto: RegisterDto) {
+    const email = this.normalizeEmail(dto.email);
+    const companyName = dto.companyName.trim();
+    const name = dto.name.trim();
+
+    if (!companyName || !name || !email) {
+      throw new BadRequestException('Company name, full name, and email are required');
     }
 
-    const configEnv = this.config.get<string>('NODE_ENV');
-    const procEnv = process.env.NODE_ENV;
-    const isProd =
-      configEnv?.trim().toLowerCase() === 'production' ||
-      procEnv?.trim().toLowerCase() === 'production';
+    assertStrongPassword(dto.password, 'Password');
 
-    const mockAuthFlag =
-      this.config.get<string>('ALLOW_DEV_MOCK_AUTH') ??
-      process.env.ALLOW_DEV_MOCK_AUTH ??
-      'false';
-    const allowDevMockAuth = String(mockAuthFlag).trim().toLowerCase() === 'true';
+    const genericResponse = {
+      success: true,
+      message:
+        'If your registration can be completed, a verification link has been sent to your work email address.',
+    };
 
-    const googleClientId =
-      this.config.get<string>('GOOGLE_CLIENT_ID') ?? process.env.GOOGLE_CLIENT_ID;
-    const hasConfiguredClientId = Boolean(
-      googleClientId &&
-        googleClientId.trim() !== '' &&
-        !googleClientId.includes('your_google_client_id'),
+    const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
+    const { rawToken, tokenHash, tokenHashPrefix } = this.generateOpaqueToken();
+    const expiresAt = new Date(Date.now() + VERIFICATION_TOKEN_TTL_MS);
+
+    let created: { tenant: any; user: any } | null = null;
+    const emailHashPrefix = crypto.createHash('sha256').update(email).digest('hex').substring(0, 8);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const slug = this.buildWorkspaceSlug(companyName);
+      try {
+        created = await this.prisma.$transaction(async (tx) => {
+          const now = new Date();
+          const existingUser = await tx.user.findFirst({
+            where: { email: { equals: email, mode: 'insensitive' } },
+            include: {
+              tenant: {
+                include: {
+                  _count: {
+                    select: {
+                      users: true,
+                      customers: true,
+                      invoices: true,
+                      payments: true,
+                      paymentRefunds: true,
+                      paymentOrderIntents: true,
+                      collectionCases: true,
+                      followUpTasks: true,
+                      callSessions: true,
+                      recordingPlaybackTickets: true,
+                      notifications: true,
+                      notificationOutbox: true,
+                      integrationCfgs: true,
+                      actionProposals: true,
+                      voicePrompts: true,
+                      documentDeliveryRequests: true,
+                      deliveryAttempts: true,
+                      workspaceInvitations: true,
+                    },
+                  },
+                  users: { select: { id: true } },
+                },
+              },
+              emailVerificationTokens: {
+                orderBy: { createdAt: 'desc' },
+                take: 5,
+              },
+            },
+          });
+
+          if (existingUser) {
+            // Verified, active, or legacy deactivated account (no pending verification tokens): never overwrite, reveal, or reactivate
+            const hasPendingTokenHistory = (existingUser.emailVerificationTokens?.length ?? 0) > 0;
+            if (existingUser.isActive || existingUser.emailVerifiedAt !== null || !hasPendingTokenHistory) {
+              this.logger.log(`Public registration skipped for existing/ineligible email (emailHash=${emailHashPrefix})`);
+              return null;
+            }
+
+            const hasUnexpiredToken = existingUser.emailVerificationTokens.some(
+              (t) => t.usedAt === null && t.expiresAt > now,
+            );
+            if (hasUnexpiredToken) {
+              this.logger.log(
+                `Public registration skipped because unexpired pending verification exists (emailHash=${emailHashPrefix})`,
+              );
+              return null;
+            }
+
+            const counts = (existingUser.tenant as any)?._count as Record<string, number> | undefined;
+            const hasProtectedRecords = await this.hasProtectedTenantData(
+              tx,
+              existingUser.tenantId,
+              existingUser.id,
+              counts,
+            );
+
+            // Revalidate inside transaction that tenant contains only the single abandoned pending ADMIN and zero protected records
+            const isSoleAbandonedSignup =
+              existingUser.role === UserRole.ADMIN &&
+              !existingUser.isActive &&
+              existingUser.emailVerifiedAt === null &&
+              Boolean(existingUser.tenant) &&
+              (existingUser.tenant!.users?.length ?? 0) === 1 &&
+              existingUser.tenant!.users[0]?.id === existingUser.id &&
+              !hasProtectedRecords;
+
+            if (!isSoleAbandonedSignup) {
+              return null;
+            }
+
+            // Preserve audit integrity (AuditLog_userId_fkey): update pending user & tenant in place via optimistic CAS on updatedAt
+            const existingUpdatedMs =
+              existingUser.updatedAt instanceof Date ? existingUser.updatedAt.getTime() : 0;
+            const nextUpdatedAt = new Date(Math.max(now.getTime(), existingUpdatedMs + 1));
+
+            const claimed = await tx.user.updateMany({
+              where: {
+                id: existingUser.id,
+                tenantId: existingUser.tenantId,
+                isActive: false,
+                emailVerifiedAt: null,
+                role: UserRole.ADMIN,
+                ...(existingUser.updatedAt ? { updatedAt: existingUser.updatedAt } : {}),
+              },
+              data: {
+                email,
+                name,
+                passwordHash,
+                updatedAt: nextUpdatedAt,
+              },
+            });
+            if (claimed.count !== 1) {
+              throw new RegistrationConflictAbort('Abandoned pending signup concurrently modified');
+            }
+
+            await tx.emailVerificationToken.updateMany({
+              where: { userId: existingUser.id, usedAt: null },
+              data: { usedAt: now },
+            });
+
+            const updatedTenant = await tx.tenant.update({
+              where: { id: existingUser.tenantId },
+              data: {
+                name: companyName,
+                slug,
+              },
+            });
+
+            await tx.emailVerificationToken.create({
+              data: {
+                tokenHash,
+                userId: existingUser.id,
+                tenantId: existingUser.tenantId,
+                expiresAt,
+              },
+            });
+
+            await tx.auditLog.create({
+              data: {
+                tenantId: existingUser.tenantId,
+                userId: existingUser.id,
+                action: 'auth.workspace_reregistered',
+                entityType: 'Tenant',
+                entityId: existingUser.tenantId,
+                metadata: {
+                  role: UserRole.ADMIN,
+                  verificationRequired: true,
+                  tokenHashPrefix,
+                },
+              },
+            });
+
+            const updatedUser = await tx.user.findUnique({ where: { id: existingUser.id } });
+            return { tenant: updatedTenant, user: updatedUser ?? { ...existingUser, email, name, passwordHash } };
+          }
+
+          const tenant = await tx.tenant.create({
+            data: {
+              name: companyName,
+              slug,
+            },
+          });
+
+          // Always ADMIN for first workspace registrant; explicitly inactive & unverified until email verification
+          const createdUser = await tx.user.create({
+            data: {
+              email,
+              name,
+              passwordHash,
+              role: UserRole.ADMIN,
+              isActive: false,
+              emailVerifiedAt: null,
+              tenantId: tenant.id,
+            },
+          });
+
+          await tx.emailVerificationToken.create({
+            data: {
+              tokenHash,
+              userId: createdUser.id,
+              tenantId: tenant.id,
+              expiresAt,
+            },
+          });
+
+          await tx.auditLog.create({
+            data: {
+              tenantId: tenant.id,
+              userId: createdUser.id,
+              action: 'auth.workspace_registered',
+              entityType: 'Tenant',
+              entityId: tenant.id,
+              metadata: {
+                role: UserRole.ADMIN,
+                verificationRequired: true,
+              },
+            },
+          });
+
+          return { tenant, user: createdUser };
+        });
+        break;
+      } catch (err) {
+        if (attempt === 0 && this.isSlugUniqueConstraintError(err)) {
+          continue;
+        }
+        if (err instanceof RegistrationConflictAbort || this.isEmailUniqueConstraintError(err)) {
+          this.logger.log(
+            `Concurrent public registration resolved safely without exposing state (emailHash=${emailHashPrefix})`,
+          );
+          return genericResponse;
+        }
+        throw err;
+      }
+    }
+
+    if (!created) {
+      return genericResponse;
+    }
+
+    this.logger.log(
+      `Pending workspace registered for user ${created.user.id} in tenant ${created.tenant.id} (tokenHash=${tokenHashPrefix}, expires in 30m)`,
     );
 
-    const isMockToken = rawToken.toLowerCase().startsWith('mock_');
-
-    if (isMockToken) {
-      if (isProd) {
-        this.logger.warn('Security alert: Mock Google authentication attempt rejected in production');
-        throw new UnauthorizedException('Mock Google authentication is forbidden in production');
-      }
-      if (!allowDevMockAuth) {
+    if (this.mailService) {
+      const delivery = await this.mailService.sendVerificationEmail({
+        to: created.user.email,
+        recipientName: created.user.name,
+        companyName: created.tenant.name,
+        verificationToken: rawToken,
+        userId: created.user.id,
+        tenantId: created.tenant.id,
+        tokenHashPrefix,
+      });
+      if (!delivery.sent) {
         this.logger.warn(
-          'Mock Google authentication rejected because ALLOW_DEV_MOCK_AUTH is disabled',
+          `Verification email was not delivered (user=${created.user.id}, tenant=${created.tenant.id}, tokenHash=${tokenHashPrefix}, simulated=${delivery.simulated})`,
         );
-        throw new UnauthorizedException(
-          'Mock Google authentication is disabled. Enable ALLOW_DEV_MOCK_AUTH=true only in local development.',
-        );
-      }
-
-      // Development-only mock token fallback (explicitly opted-in and non-production)
-      const parts = rawToken.split(':');
-      email = (dto.email || (parts.length > 1 ? parts[1] : 'google.user@democorp.in'))
-        .trim()
-        .toLowerCase();
-      name =
-        dto.name ||
-        (parts.length > 2 ? parts[2] : dto.email ? dto.email.split('@')[0] : 'Google User');
-    } else {
-      // Legitimate Google OAuth token verification via Google's tokeninfo API
-      if (isProd && !hasConfiguredClientId) {
-        this.logger.error('Google OAuth attempted in production without valid GOOGLE_CLIENT_ID');
-        throw new UnauthorizedException('Google OAuth is not configured on this server');
-      }
-
-      try {
-        const verifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(rawToken)}`;
-        const res = await fetch(verifyUrl);
-        if (!res.ok) {
-          throw new UnauthorizedException('Invalid Google ID token');
-        }
-        const data = await res.json();
-        if (data.email_verified !== 'true' && data.email_verified !== true) {
-          throw new UnauthorizedException('Google email is not verified');
-        }
-        if (hasConfiguredClientId && data.aud !== googleClientId) {
-          throw new UnauthorizedException('Google token audience mismatch');
-        }
-        if (!data.email || typeof data.email !== 'string') {
-          throw new UnauthorizedException('Google token is missing verified email');
-        }
-        email = data.email.trim().toLowerCase();
-        name = data.name || email.split('@')[0];
-      } catch (err: any) {
-        if (err instanceof UnauthorizedException) throw err;
-        throw new UnauthorizedException(`Failed to verify Google token: ${err.message}`);
       }
     }
 
-    // Check if user already exists
-    let user = await this.prisma.user.findFirst({
-      where: { email, isActive: true },
-      include: { tenant: true },
+    return genericResponse;
+  }
+
+  // ── Verify Email & Activate Pending Workspace Admin ────────────────────────
+  async verifyEmail(dto: VerifyEmailDto) {
+    const rawToken = (dto.token || '').trim();
+    if (!rawToken) {
+      throw new BadRequestException('Verification token is required');
+    }
+
+    const tokenHash = this.hashToken(rawToken);
+    const now = new Date();
+
+    const verified = await this.prisma.$transaction(async (tx) => {
+      const record = await tx.emailVerificationToken.findUnique({
+        where: { tokenHash },
+        include: { user: true },
+      });
+
+      if (!record || record.usedAt !== null || record.expiresAt <= now || !record.user) {
+        throw new BadRequestException('Invalid or expired email verification token');
+      }
+
+      if (record.user.emailVerifiedAt !== null) {
+        throw new BadRequestException('Email verification token has already been used');
+      }
+
+      // Atomic single-use token claim
+      const claim = await tx.emailVerificationToken.updateMany({
+        where: {
+          id: record.id,
+          usedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { usedAt: now },
+      });
+
+      if (claim.count !== 1) {
+        throw new BadRequestException('Invalid or expired email verification token');
+      }
+
+      const activatedUser = await tx.user.update({
+        where: { id: record.userId },
+        data: {
+          isActive: true,
+          emailVerifiedAt: now,
+        },
+      });
+
+      // Invalidate any other unused verification tokens for this user
+      await tx.emailVerificationToken.updateMany({
+        where: { userId: record.userId, usedAt: null },
+        data: { usedAt: now },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          tenantId: record.tenantId,
+          userId: record.userId,
+          action: 'auth.email_verified',
+          entityType: 'User',
+          entityId: record.userId,
+          metadata: {
+            verifiedAt: now.toISOString(),
+          },
+        },
+      });
+
+      return activatedUser;
     });
 
-    // Defense-in-depth: never allow mock auth to impersonate a Super Admin account even in dev
-    if (isMockToken && user && user.role === 'SUPER_ADMIN') {
-      this.logger.warn(`Security alert: Mock Google authentication blocked for SUPER_ADMIN (${email})`);
-      throw new UnauthorizedException('Mock authentication cannot be used for Super Admin accounts');
+    this.logger.log(`Email verified and account activated for user ${verified.id} in tenant ${verified.tenantId}`);
+    return {
+      success: true,
+      message: 'Email verified successfully. Your workspace is now active—please sign in.',
+    };
+  }
+
+  // ── Resend Verification Email (Pending Signups Only) ───────────────────────
+  async resendVerification(dto: ResendVerificationDto) {
+    const email = this.normalizeEmail(dto.email);
+    if (!email) {
+      throw new BadRequestException('Email is required');
     }
 
-    // If new user, create a new Tenant and User (Sign Up flow)
-    if (!user) {
-      const companyName = `${name}'s Organization`;
-      const baseSlug = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
-      const slug = `${baseSlug}-${Date.now().toString(36)}`;
+    const genericResponse = {
+      success: true,
+      message:
+        'If a pending unverified registration exists for that email address, a new verification link has been sent.',
+    };
 
-      const tenant = await this.prisma.tenant.create({
-        data: {
-          name: companyName,
-          slug,
+    const emailHashPrefix = crypto.createHash('sha256').update(email).digest('hex').substring(0, 8);
+    const { rawToken, tokenHash, tokenHashPrefix } = this.generateOpaqueToken();
+
+    const claimedUser = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.findFirst({
+        where: {
+          email: { equals: email, mode: 'insensitive' },
+          isActive: false,
+          emailVerifiedAt: null,
+        },
+        include: {
+          tenant: true,
+          emailVerificationTokens: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
         },
       });
 
-      const randomHash = await bcrypt.hash(Date.now().toString() + Math.random().toString(), 12);
-      user = await this.prisma.user.create({
+      const latestToken = user?.emailVerificationTokens?.[0];
+
+      // Strictly never issue verification links for legacy deactivated accounts without signup token history
+      if (!user || !latestToken) {
+        this.logger.log(`Resend verification skipped for ineligible or missing email (emailHash=${emailHashPrefix})`);
+        return null;
+      }
+
+      const now = new Date();
+      const cooldownCutoff = new Date(now.getTime() - RESEND_VERIFICATION_COOLDOWN_MS);
+      if (latestToken.createdAt > cooldownCutoff) {
+        this.logger.log(`Resend verification suppressed by cooldown (emailHash=${emailHashPrefix})`);
+        return null;
+      }
+
+      // Atomic compare-and-set on the pending user row prevents concurrent double-issuance under READ COMMITTED.
+      const nextUpdatedAt = new Date(Math.max(now.getTime(), (user.updatedAt?.getTime() ?? 0) + 1));
+      const claimed = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          isActive: false,
+          emailVerifiedAt: null,
+          updatedAt: user.updatedAt,
+        },
         data: {
-          email,
+          updatedAt: nextUpdatedAt,
+        },
+      });
+
+      if (claimed.count !== 1) {
+        this.logger.log(`Resend verification lost concurrent claim (emailHash=${emailHashPrefix})`);
+        return null;
+      }
+
+      // Preserve any still-unexpired verification tokens until verified or naturally expired.
+      const expiresAt = new Date(now.getTime() + VERIFICATION_TOKEN_TTL_MS);
+      await tx.emailVerificationToken.create({
+        data: {
+          tokenHash,
+          userId: user.id,
+          tenantId: user.tenantId,
+          expiresAt,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          tenantId: user.tenantId,
+          userId: user.id,
+          action: 'auth.verification_reissued',
+          entityType: 'User',
+          entityId: user.id,
+          metadata: { tokenHashPrefix },
+        },
+      });
+
+      return user;
+    });
+
+    if (!claimedUser) {
+      return genericResponse;
+    }
+
+    if (this.mailService) {
+      const delivery = await this.mailService.sendVerificationEmail({
+        to: claimedUser.email,
+        recipientName: claimedUser.name,
+        companyName: claimedUser.tenant?.name || 'myCashflo workspace',
+        verificationToken: rawToken,
+        userId: claimedUser.id,
+        tenantId: claimedUser.tenantId,
+        tokenHashPrefix,
+      });
+      if (!delivery.sent) {
+        this.logger.warn(
+          `Resent verification email was not delivered (user=${claimedUser.id}, tenant=${claimedUser.tenantId}, tokenHash=${tokenHashPrefix}, simulated=${delivery.simulated})`,
+        );
+      }
+    }
+
+    return genericResponse;
+  }
+
+  // ── Accept Admin-Issued Workspace Invitation ───────────────────────────────
+  async acceptInvitation(dto: AcceptInvitationDto) {
+    const rawToken = (dto.token || '').trim();
+    const name = dto.name.trim();
+    if (!rawToken || !name) {
+      throw new BadRequestException('Invitation token and full name are required');
+    }
+
+    assertStrongPassword(dto.password, 'Password');
+
+    const tokenHash = this.hashToken(rawToken);
+    const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
+    const now = new Date();
+
+    const accepted = await this.prisma.$transaction(async (tx) => {
+      const invitation = await tx.workspaceInvitation.findUnique({
+        where: { tokenHash },
+      });
+
+      if (
+        !invitation ||
+        invitation.revokedAt !== null ||
+        invitation.acceptedAt !== null ||
+        invitation.expiresAt <= now
+      ) {
+        throw new BadRequestException('Invalid, expired, or revoked workspace invitation');
+      }
+
+      // Enforce invite role allowlist strictly from server-stored record (never from client)
+      if (invitation.role !== UserRole.AGENT && invitation.role !== UserRole.MANAGER) {
+        throw new ForbiddenException('Invitation role is not permitted');
+      }
+
+      // Atomic single-use claim to prevent concurrent acceptance races
+      const claim = await tx.workspaceInvitation.updateMany({
+        where: {
+          id: invitation.id,
+          acceptedAt: null,
+          revokedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { acceptedAt: now },
+      });
+
+      if (claim.count !== 1) {
+        throw new BadRequestException('Invitation has already been accepted or invalidated');
+      }
+
+      const normalizedEmail = this.normalizeEmail(invitation.email);
+      const existingUser = await tx.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+      if (existingUser) {
+        throw new ConflictException('An account with this email address already exists');
+      }
+
+      const createdUser = await tx.user.create({
+        data: {
+          email: normalizedEmail,
           name,
-          passwordHash: randomHash,
-          role: 'ADMIN',
-          tenantId: tenant.id,
+          passwordHash,
+          role: invitation.role,
+          tenantId: invitation.tenantId,
+          isActive: true,
+          emailVerifiedAt: now,
         },
-        include: { tenant: true },
       });
 
-      this.logger.log(`New user registered via Google: ${email} (Tenant: ${tenant.name})`);
-    } else {
-      this.logger.log(`Existing user authenticated via Google: ${email}`);
-    }
+      await tx.auditLog.create({
+        data: {
+          tenantId: invitation.tenantId,
+          userId: createdUser.id,
+          action: 'user.invitation_accepted',
+          entityType: 'WorkspaceInvitation',
+          entityId: invitation.id,
+          metadata: {
+            role: createdUser.role,
+            invitedByUserId: invitation.invitedByUserId,
+          },
+        },
+      });
 
-    const tokens = await this.issueTokens(user.id, user.tenantId, user.role, user.tokensValidAfter);
+      return createdUser;
+    });
+
+    this.logger.log(
+      `Workspace invitation accepted for user ${accepted.id} in tenant ${accepted.tenantId} (role=${accepted.role})`,
+    );
 
     return {
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        tenantId: user.tenantId,
-      },
-      tokens,
+      success: true,
+      message: 'Invitation accepted successfully. You can now sign in to your workspace.',
     };
   }
 
@@ -580,12 +1168,12 @@ export class AuthService {
         data: { revoked: true },
       });
 
-      // Verify active user
+      // Verify active, verified user
       const user = await tx.user.findFirst({
         where: { id: userId, isActive: true },
       });
-      if (!user) {
-        throw new UnauthorizedException('User account not found or inactive');
+      if (!user || user.emailVerifiedAt === null) {
+        throw new UnauthorizedException('User account not found, inactive, or unverified');
       }
 
       // Generate rotated token pair
@@ -717,7 +1305,7 @@ export class AuthService {
     }> = [];
 
     if (typeof this.prisma.user.findMany === 'function') {
-      matches = await this.prisma.user.findMany({
+      const rawMatches = await this.prisma.user.findMany({
         where: {
           email: { equals: email, mode: 'insensitive' },
           isActive: true,
@@ -728,14 +1316,16 @@ export class AuthService {
           name: true,
           tenantId: true,
           passwordHash: true,
+          emailVerifiedAt: true,
         },
         take: 2,
       });
+      matches = rawMatches.filter((u: any) => u.emailVerifiedAt !== null);
     } else {
       const single = await this.prisma.user.findFirst({
         where: { email, isActive: true },
       });
-      if (single) {
+      if (single && (single as any).emailVerifiedAt !== null) {
         matches = [single];
       }
     }
@@ -784,8 +1374,8 @@ export class AuthService {
       `Password reset token generated for user ${user.id} in tenant ${user.tenantId} (tokenHash prefix: ${tokenHashPrefix}..., expires in 15m)`,
     );
 
-    if (this.passwordResetEmail) {
-      const deliveryResult = await this.passwordResetEmail.sendPasswordResetEmail({
+    if (this.mailService) {
+      const deliveryResult = await this.mailService.sendPasswordResetEmail({
         to: user.email,
         recipientName: user.name,
         resetToken,
@@ -800,7 +1390,7 @@ export class AuthService {
       }
     } else if (process.env.NODE_ENV !== 'test') {
       this.logger.error(
-        `PasswordResetEmailService is not configured; cannot deliver reset email (user=${user.id}, tenant=${user.tenantId}, tokenHash=${tokenHashPrefix})`,
+        `AuthEmailService is not configured; cannot deliver reset email (user=${user.id}, tenant=${user.tenantId}, tokenHash=${tokenHashPrefix})`,
       );
     }
 

@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import apiClient from '../api/client'
 import { AuthProvider } from '../store/AuthContext'
 import { ChangePasswordCard } from '../components/auth/ChangePasswordCard'
 import { TeamUsersView } from '../components/team/TeamUsersView'
+import AcceptInvitePage from '../pages/AcceptInvitePage'
 import { ACCESS_TOKEN_KEY } from '../utils/authStorage'
 
 vi.mock('../api/client', () => ({
@@ -92,8 +94,8 @@ describe('Frontend Password Policy Validation', () => {
     })
   })
 
-  describe('TeamUsersView user creation form', () => {
-    it('shows policy feedback and blocks creating users with weak temporary passwords', async () => {
+  describe('TeamUsersView direct-creation bypass removal & AcceptInvitePage policy', () => {
+    it('does not expose direct user creation form in TeamUsersView and enforces policy on AcceptInvitePage', async () => {
       const user = userEvent.setup()
       localStorage.setItem(ACCESS_TOKEN_KEY, 'admin-jwt')
       mockedGet.mockImplementation((url: string) => {
@@ -102,53 +104,56 @@ describe('Frontend Password Policy Validation', () => {
             data: { id: 'a1', email: 'admin@acme.in', name: 'Admin', role: 'ADMIN', tenantId: 't1' },
           })
         }
-        if (url === '/users') {
-          return Promise.resolve({ data: [] })
-        }
         return Promise.resolve({ data: [] })
       })
 
-      render(
+      const view = render(
         <AuthProvider>
           <TeamUsersView />
         </AuthProvider>,
       )
 
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: /\+ invite user/i })).toBeInTheDocument()
+        expect(screen.getByRole('button', { name: /send email invite/i })).toBeInTheDocument()
       })
 
-      await user.click(screen.getByRole('button', { name: /\+ invite user/i }))
+      expect(screen.queryByRole('button', { name: /\+ invite user/i })).not.toBeInTheDocument()
+      expect(screen.queryByText(/add new team member/i)).not.toBeInTheDocument()
+      expect(screen.queryByLabelText(/temporary password/i)).not.toBeInTheDocument()
+      view.unmount()
 
-      await user.type(screen.getByPlaceholderText(/ramesh kumar/i), 'Pooja Verma')
-      await user.type(screen.getByPlaceholderText(/ramesh@company\.in/i), 'pooja@acme.in')
-      const passwordInput = screen.getByLabelText(/temporary password/i)
-      const createBtn = screen.getByRole('button', { name: /create user/i })
+      render(
+        <MemoryRouter initialEntries={['/accept-invite#token=invite-tok-policy']}>
+          <Routes>
+            <Route path="/accept-invite" element={<AcceptInvitePage />} />
+          </Routes>
+        </MemoryRouter>,
+      )
 
-      await user.type(passwordInput, 'weakpass')
-      expect(screen.getByText(/at least 8 characters/i)).toBeInTheDocument()
-      expect(screen.getByText(/uppercase and lowercase letters/i)).toBeInTheDocument()
-      expect(screen.getByText(/at least one number or special symbol/i)).toBeInTheDocument()
-      expect(createBtn).toBeDisabled()
+      await user.type(screen.getByLabelText(/full name/i), 'Pooja Verma')
+      await user.type(screen.getByLabelText(/^password$/i), 'weak')
+      await user.type(screen.getByLabelText(/confirm password/i), 'weak')
+      await user.click(screen.getByRole('button', { name: /accept invitation/i }))
+
+      expect(screen.getByRole('alert')).toHaveTextContent(/at least 8 characters/i)
       expect(mockedPost).not.toHaveBeenCalled()
 
-      // Replace with compliant password
-      await user.clear(passwordInput)
-      await user.type(passwordInput, 'AgentPass!2026')
-      expect(createBtn).toBeEnabled()
+      await user.clear(screen.getByLabelText(/^password$/i))
+      await user.clear(screen.getByLabelText(/confirm password/i))
+      await user.type(screen.getByLabelText(/^password$/i), 'AgentPass!2026')
+      await user.type(screen.getByLabelText(/confirm password/i), 'AgentPass!2026')
 
       mockedPost.mockResolvedValueOnce({
-        data: { id: 'u2', email: 'pooja@acme.in', name: 'Pooja Verma', role: 'AGENT', isActive: true },
+        data: { success: true, message: 'Invitation accepted successfully.' },
       })
 
-      await user.click(createBtn)
+      await user.click(screen.getByRole('button', { name: /accept invitation/i }))
 
       await waitFor(() => {
-        expect(mockedPost).toHaveBeenCalledWith('/users', {
+        expect(mockedPost).toHaveBeenCalledWith('/auth/accept-invitation', {
+          token: 'invite-tok-policy',
           name: 'Pooja Verma',
-          email: 'pooja@acme.in',
           password: 'AgentPass!2026',
-          role: 'AGENT',
         })
       })
     })

@@ -9,6 +9,11 @@ import { UpdateProfileDto } from './dto/update-profile.dto.js';
 import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { ResetPasswordDto } from './dto/reset-password.dto.js';
+import { RegisterDto } from './dto/register.dto.js';
+import { VerifyEmailDto } from './dto/verify-email.dto.js';
+import { ResendVerificationDto } from './dto/resend-verification.dto.js';
+import { AcceptInvitationDto } from './dto/accept-invitation.dto.js';
+import { Throttle } from '../common/rate-limit.guard.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 import { CurrentUser } from './current-user.decorator.js';
 import type { AuthUser } from './current-user.decorator.js';
@@ -25,6 +30,44 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Invalid credentials' })
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
+  }
+
+  @Post('register')
+  @HttpCode(HttpStatus.CREATED)
+  @Throttle({ limit: 10, ttlSeconds: 60 })
+  @ApiOperation({ summary: 'Register a new company workspace and pending ADMIN account' })
+  @ApiResponse({ status: 201, description: 'Registration accepted and verification dispatched if eligible' })
+  register(@Body() dto: RegisterDto) {
+    return this.authService.register(dto);
+  }
+
+  @Post('verify-email')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ limit: 20, ttlSeconds: 60 })
+  @ApiOperation({ summary: 'Verify workspace email address and activate ADMIN account' })
+  @ApiResponse({ status: 200, description: 'Email verified successfully' })
+  @ApiResponse({ status: 400, description: 'Invalid, expired, or already used verification token' })
+  verifyEmail(@Body() dto: VerifyEmailDto) {
+    return this.authService.verifyEmail(dto);
+  }
+
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ limit: 10, ttlSeconds: 60 })
+  @ApiOperation({ summary: 'Resend email verification link for pending unverified registration' })
+  @ApiResponse({ status: 200, description: 'Verification link reissued if eligible' })
+  resendVerification(@Body() dto: ResendVerificationDto) {
+    return this.authService.resendVerification(dto);
+  }
+
+  @Post('accept-invitation')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ limit: 20, ttlSeconds: 60 })
+  @ApiOperation({ summary: 'Accept workspace invitation and create verified team member account' })
+  @ApiResponse({ status: 200, description: 'Invitation accepted and account created' })
+  @ApiResponse({ status: 400, description: 'Invalid, expired, or revoked invitation token' })
+  acceptInvitation(@Body() dto: AcceptInvitationDto) {
+    return this.authService.acceptInvitation(dto);
   }
 
   @Post('refresh')

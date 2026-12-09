@@ -1,10 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
-import { usersApi, type UserItem } from '../../api/users'
+import { usersApi, type UserItem, type WorkspaceInvitationItem } from '../../api/users'
 import { useAuth } from '../../store/AuthContext'
 import { useToast } from '../../store/ToastContext'
-import { PasswordInput } from '../ui/PasswordInput'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
-import { evaluatePasswordPolicy } from '../../utils/passwordPolicy'
 import { extractSafeErrorMessage } from '../../utils/safeError'
 
 export function TeamUsersView() {
@@ -13,13 +11,6 @@ export function TeamUsersView() {
   const [users, setUsers] = useState<UserItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [isModalOpen, setIsModalOpen] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [newEmail, setNewEmail] = useState('')
-  const [newPassword, setNewPassword] = useState('')
-  const [newRole, setNewRole] = useState<'ADMIN' | 'MANAGER' | 'AGENT'>('AGENT')
-  const [submitting, setSubmitting] = useState(false)
-  const [modalError, setModalError] = useState<string | null>(null)
 
   const [pendingRoleChange, setPendingRoleChange] = useState<{
     user: UserItem
@@ -30,7 +21,31 @@ export function TeamUsersView() {
   const [confirmError, setConfirmError] = useState<string | null>(null)
   const actionInFlightRef = useRef(false)
 
+  // Admin workspace email invitations (AGENT / MANAGER only)
+  const [invitations, setInvitations] = useState<WorkspaceInvitationItem[]>([])
+  const [loadingInvitations, setLoadingInvitations] = useState(false)
+  const [isInviteModalOpen, setIsInviteModalOpen] = useState(false)
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteName, setInviteName] = useState('')
+  const [inviteRole, setInviteRole] = useState<'AGENT' | 'MANAGER'>('AGENT')
+  const [sendingInvite, setSendingInvite] = useState(false)
+  const [inviteModalError, setInviteModalError] = useState<string | null>(null)
+  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null)
+
   const isTenantAdmin = currentUser?.role === 'ADMIN'
+
+  const loadInvitations = async () => {
+    if (!isTenantAdmin) return
+    setLoadingInvitations(true)
+    try {
+      const data = await usersApi.listInvitations()
+      setInvitations(Array.isArray(data) ? data : [])
+    } catch {
+      setInvitations([])
+    } finally {
+      setLoadingInvitations(false)
+    }
+  }
 
   const loadUsers = async () => {
     if (!isTenantAdmin) {
@@ -52,48 +67,12 @@ export function TeamUsersView() {
 
   useEffect(() => {
     if (isTenantAdmin) {
-      loadUsers()
+      void loadUsers()
+      void loadInvitations()
     } else {
       setLoading(false)
     }
   }, [isTenantAdmin])
-
-  const passwordPolicy = evaluatePasswordPolicy(newPassword)
-
-  const handleCreateUser = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!newName.trim() || !newEmail.trim() || !newPassword) {
-      setModalError('Name, email, and password are required.')
-      return
-    }
-    if (passwordPolicy.errorMessage) {
-      setModalError(passwordPolicy.errorMessage)
-      return
-    }
-    setSubmitting(true)
-    setModalError(null)
-    try {
-      await usersApi.create({
-        name: newName.trim(),
-        email: newEmail.trim().toLowerCase(),
-        password: newPassword,
-        role: newRole,
-      })
-      toast.success(`Team member ${newName.trim()} created (${newRole}).`)
-      setIsModalOpen(false)
-      setNewName('')
-      setNewEmail('')
-      setNewPassword('')
-      setNewRole('AGENT')
-      await loadUsers()
-    } catch (err: unknown) {
-      const msg = extractSafeErrorMessage(err, 'Failed to create user')
-      setModalError(msg)
-      toast.error(msg)
-    } finally {
-      setSubmitting(false)
-    }
-  }
 
   const handleRequestRoleChange = (targetUser: UserItem, nextRole: 'ADMIN' | 'MANAGER' | 'AGENT') => {
     if (targetUser.role === nextRole) return
@@ -120,6 +99,56 @@ export function TeamUsersView() {
     } finally {
       setConfirmingAction(false)
       actionInFlightRef.current = false
+    }
+  }
+
+  const handleSendInvitation = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const cleanEmail = inviteEmail.trim().toLowerCase()
+    const cleanName = inviteName.trim()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setInviteModalError('Enter a valid work email address.')
+      return
+    }
+    setSendingInvite(true)
+    setInviteModalError(null)
+    try {
+      const created = await usersApi.createInvitation({
+        email: cleanEmail,
+        name: cleanName || undefined,
+        role: inviteRole,
+      })
+      if (created.emailDeliverySent) {
+        toast.success(`Invitation sent to ${cleanEmail} (${inviteRole}).`)
+      } else {
+        toast.warning(
+          `Invitation created for ${cleanEmail} (${inviteRole}), but email delivery is currently disabled or unavailable.`,
+        )
+      }
+      setIsInviteModalOpen(false)
+      setInviteEmail('')
+      setInviteName('')
+      setInviteRole('AGENT')
+      await loadInvitations()
+    } catch (err: unknown) {
+      const msg = extractSafeErrorMessage(err, 'Failed to create invitation.')
+      setInviteModalError(msg)
+      toast.error(msg)
+    } finally {
+      setSendingInvite(false)
+    }
+  }
+
+  const handleRevokeInvitation = async (id: string) => {
+    setRevokingInviteId(id)
+    try {
+      await usersApi.revokeInvitation(id)
+      toast.success('Invitation revoked.')
+      await loadInvitations()
+    } catch (err: unknown) {
+      toast.error(extractSafeErrorMessage(err, 'Failed to revoke invitation.'))
+    } finally {
+      setRevokingInviteId(null)
     }
   }
 
@@ -163,16 +192,18 @@ export function TeamUsersView() {
               Manage team members, roles, and access boundaries within your organization tenant.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setModalError(null)
-              setIsModalOpen(true)
-            }}
-            className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 shadow-sm cursor-pointer transition-colors"
-          >
-            + Invite User
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setInviteModalError(null)
+                setIsInviteModalOpen(true)
+              }}
+              className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 shadow-sm cursor-pointer transition-colors"
+            >
+              ✉ Send Email Invite
+            </button>
+          </div>
         </div>
 
         {error && (
@@ -280,8 +311,95 @@ export function TeamUsersView() {
         </div>
       </div>
 
-      {/* Invite/Create User Modal */}
-      {isModalOpen && (
+      {/* Workspace Email Invitations */}
+      <div
+        className="rounded-2xl p-6"
+        style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}
+      >
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Workspace Invitations</h3>
+            <p className="text-xs text-white/50 mt-0.5">
+              Pending and historical email invitations (AGENT and MANAGER roles only).
+            </p>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-xl border border-white/5">
+          <table className="w-full text-xs">
+            <thead>
+              <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border)' }}>
+                {['Email', 'Name', 'Role', 'Status', 'Expires', 'Actions'].map((h) => (
+                  <th
+                    key={h}
+                    className="px-5 py-3 text-left font-medium uppercase tracking-wider text-white/60"
+                  >
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/5">
+              {loadingInvitations ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-white/50">
+                    Loading invitations…
+                  </td>
+                </tr>
+              ) : invitations.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-white/50">
+                    No workspace invitations found.
+                  </td>
+                </tr>
+              ) : (
+                invitations.map((inv) => (
+                  <tr key={inv.id} className="hover:bg-white/[0.02]">
+                    <td className="px-5 py-3 font-mono text-white/80">{inv.email}</td>
+                    <td className="px-5 py-3 text-white/70">{inv.name || '—'}</td>
+                    <td className="px-5 py-3 font-semibold text-indigo-300">{inv.role}</td>
+                    <td className="px-5 py-3">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                          inv.status === 'PENDING'
+                            ? 'bg-amber-500/10 text-amber-300 border border-amber-500/30'
+                            : inv.status === 'ACCEPTED'
+                              ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-slate-500/10 text-slate-300 border border-slate-500/30'
+                        }`}
+                      >
+                        {inv.status}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 text-white/50">
+                      {new Date(inv.expiresAt).toLocaleDateString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                      })}
+                    </td>
+                    <td className="px-5 py-3">
+                      {inv.status === 'PENDING' && (
+                        <button
+                          type="button"
+                          disabled={revokingInviteId === inv.id}
+                          onClick={() => handleRevokeInvitation(inv.id)}
+                          className="px-2.5 py-1 rounded text-[11px] bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 cursor-pointer disabled:opacity-50"
+                        >
+                          {revokingInviteId === inv.id ? 'Revoking…' : 'Revoke'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Send Email Invitation Modal */}
+      {isInviteModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div
             className="w-full max-w-md rounded-2xl overflow-hidden shadow-2xl flex flex-col"
@@ -291,118 +409,84 @@ export function TeamUsersView() {
             }}
           >
             <div className="px-6 py-4 flex items-center justify-between border-b border-white/10">
-              <h3 className="text-sm font-semibold text-white">Add New Team Member</h3>
+              <h3 className="text-sm font-semibold text-white">Send Workspace Invitation</h3>
               <button
                 type="button"
-                onClick={() => setIsModalOpen(false)}
+                onClick={() => setIsInviteModalOpen(false)}
                 className="text-white/60 hover:text-white"
               >
                 ✕
               </button>
             </div>
 
-            <form onSubmit={handleCreateUser} className="p-6 space-y-4 text-xs">
-              {modalError && (
-                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300">
-                  ⚠️ {modalError}
+            <form onSubmit={handleSendInvitation} className="p-6 space-y-4 text-xs" noValidate>
+              {inviteModalError && (
+                <div role="alert" className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300">
+                  ⚠️ {inviteModalError}
                 </div>
               )}
 
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-white/70 mb-1">Full Name *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="e.g. Ramesh Kumar"
-                    className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+              <div>
+                <label htmlFor="invite-email" className="block text-white/70 mb-1">
+                  Work Email Address *
+                </label>
+                <input
+                  id="invite-email"
+                  type="email"
+                  required
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                  disabled={sendingInvite}
+                  placeholder="teammate@company.com"
+                  className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
 
-                <div>
-                  <label className="block text-white/70 mb-1">Email Address *</label>
-                  <input
-                    type="email"
-                    required
-                    value={newEmail}
-                    onChange={(e) => setNewEmail(e.target.value)}
-                    placeholder="ramesh@company.in"
-                    className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+              <div>
+                <label htmlFor="invite-member-name" className="block text-white/70 mb-1">
+                  Full Name (optional)
+                </label>
+                <input
+                  id="invite-member-name"
+                  type="text"
+                  value={inviteName}
+                  onChange={(e) => setInviteName(e.target.value)}
+                  disabled={sendingInvite}
+                  placeholder="e.g. Rahul Verma"
+                  className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
 
-                <div>
-                  <label htmlFor="invite-temp-password" className="block text-white/70 mb-1">
-                    Temporary Password *
-                  </label>
-                  <PasswordInput
-                    id="invite-temp-password"
-                    required
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Min 8 chars, upper, lower, number/symbol"
-                    className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
-                  />
-                  {newPassword.length > 0 && (
-                    <div className="mt-2 p-2.5 rounded-lg bg-black/30 border border-white/10 text-[11px] space-y-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className={passwordPolicy.hasMinLength ? 'text-emerald-400' : 'text-slate-500'}>
-                          {passwordPolicy.hasMinLength ? '✓' : '○'}
-                        </span>
-                        <span className={passwordPolicy.hasMinLength ? 'text-slate-200' : 'text-slate-400'}>
-                          At least 8 characters
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className={passwordPolicy.hasMixedCase ? 'text-emerald-400' : 'text-slate-500'}>
-                          {passwordPolicy.hasMixedCase ? '✓' : '○'}
-                        </span>
-                        <span className={passwordPolicy.hasMixedCase ? 'text-slate-200' : 'text-slate-400'}>
-                          Uppercase and lowercase letters
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className={passwordPolicy.hasNumberOrSymbol ? 'text-emerald-400' : 'text-slate-500'}>
-                          {passwordPolicy.hasNumberOrSymbol ? '✓' : '○'}
-                        </span>
-                        <span className={passwordPolicy.hasNumberOrSymbol ? 'text-slate-200' : 'text-slate-400'}>
-                          At least one number or special symbol
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-white/70 mb-1">Role *</label>
-                  <select
-                    value={newRole}
-                    onChange={(e) => setNewRole(e.target.value as any)}
-                    className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="AGENT">AGENT (Collection Agent — Assigned Cases Only)</option>
-                    <option value="MANAGER">MANAGER (Collections Manager — All Cases & Reminders)</option>
-                    <option value="ADMIN">ADMIN (Tenant Administrator — Full Tenant Access)</option>
-                  </select>
-                </div>
+              <div>
+                <label htmlFor="invite-role" className="block text-white/70 mb-1">
+                  Invited Role *
+                </label>
+                <select
+                  id="invite-role"
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as 'AGENT' | 'MANAGER')}
+                  disabled={sendingInvite}
+                  className="w-full p-2.5 rounded-lg bg-black/40 border border-white/10 text-white focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="AGENT">AGENT (Collection Agent — Assigned Cases Only)</option>
+                  <option value="MANAGER">MANAGER (Collections Manager — All Cases & Reminders)</option>
+                </select>
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-white/10">
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(false)}
+                  onClick={() => setIsInviteModalOpen(false)}
                   className="px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/70 hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={submitting || !passwordPolicy.isValid}
-                  className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-lg shadow-indigo-600/30"
+                  disabled={sendingInvite}
+                  className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-50 cursor-pointer"
                 >
-                  {submitting ? 'Creating…' : 'Create User'}
+                  {sendingInvite ? 'Sending…' : 'Send Invitation'}
                 </button>
               </div>
             </form>

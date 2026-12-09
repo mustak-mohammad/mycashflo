@@ -128,8 +128,189 @@ function parseArgs() {
   return options;
 }
 
+/**
+ * Core transaction-safe Super Admin provisioning / promotion logic.
+ * Explicitly verifies newly created trusted accounts and never automatically
+ * reactivates deactivated accounts or bypasses verification during promotion.
+ */
+export async function provisionOrPromoteSuperAdmin(
+  prisma,
+  {
+    email: rawEmail,
+    name: rawName,
+    password,
+    allowPromote = false,
+    updatePassword = false,
+    hashPasswordFn = (pwd) => bcrypt.hash(pwd, BCRYPT_ROUNDS),
+  },
+) {
+  const email = (rawEmail || '').trim().toLowerCase();
+  const name = (rawName || 'Platform Super Admin').trim();
+
+  if (!email || !email.includes('@')) {
+    throw new Error('A valid email is required.');
+  }
+  if (!password || password.length < 8) {
+    throw new Error('A secure password with at least 8 characters is required.');
+  }
+
+  const existingUser = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: 'insensitive' } },
+    include: { tenant: true },
+  });
+
+  if (existingUser) {
+    const targetTenantId = existingUser.tenantId;
+
+    // Repeat execution: User is already a SUPER_ADMIN
+    if (existingUser.role === 'SUPER_ADMIN') {
+      if (!updatePassword) {
+        return {
+          status: 'ALREADY_EXISTS',
+          user: existingUser,
+          tenant: existingUser.tenant,
+        };
+      }
+
+      const passwordHash = await hashPasswordFn(password);
+      // Preserve existing isActive and emailVerifiedAt; never auto-reactivate deactivated accounts
+      const updated = await prisma.user.update({
+        where: { id: existingUser.id },
+        data: { passwordHash, name: name || existingUser.name },
+      });
+
+      await prisma.auditLog.create({
+        data: {
+          tenantId: targetTenantId,
+          userId: existingUser.id,
+          action: 'platform.super_admin_credentials_updated',
+          entityType: 'User',
+          entityId: existingUser.id,
+          metadata: {
+            email: existingUser.email,
+            action: 'updated_super_admin_password',
+            timestamp: new Date().toISOString(),
+          },
+        },
+      });
+
+      return {
+        status: 'PASSWORD_UPDATED',
+        user: updated,
+        tenant: existingUser.tenant,
+      };
+    }
+
+    // Existing user has another role (e.g. ADMIN, MANAGER, AGENT)
+    if (!allowPromote) {
+      throw new Error(
+        `Conflict Error: An account with email '${email}' already exists with role '${existingUser.role}' in tenant '${existingUser.tenant?.name || 'unknown'}' (${existingUser.tenant?.slug || 'unknown'}). Pass --allow-promote only for active, verified accounts.`,
+      );
+    }
+
+    if (!existingUser.isActive) {
+      throw new Error(
+        `Cannot promote deactivated or inactive account '${email}' to SUPER_ADMIN. Reactivate explicitly before promotion.`,
+      );
+    }
+
+    if (!existingUser.emailVerifiedAt) {
+      throw new Error(
+        `Cannot promote unverified account '${email}' to SUPER_ADMIN until email verification is completed.`,
+      );
+    }
+
+    const passwordHash = await hashPasswordFn(password);
+
+    const updated = await prisma.user.update({
+      where: { id: existingUser.id },
+      data: {
+        role: 'SUPER_ADMIN',
+        passwordHash,
+        name: name || existingUser.name,
+        emailVerifiedAt: existingUser.emailVerifiedAt,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        tenantId: targetTenantId,
+        userId: updated.id,
+        action: 'platform.super_admin_bootstrapped',
+        entityType: 'User',
+        entityId: updated.id,
+        metadata: {
+          email: updated.email,
+          action: 'promoted_existing_user',
+          previousRole: existingUser.role,
+          timestamp: new Date().toISOString(),
+        },
+      },
+    });
+
+    return {
+      status: 'PROMOTED',
+      user: updated,
+      tenant: existingUser.tenant,
+      previousRole: existingUser.role,
+    };
+  }
+
+  // Provision dedicated platform tenant if needed
+  let platformTenant = await prisma.tenant.findUnique({
+    where: { slug: 'platform' },
+  });
+
+  if (!platformTenant) {
+    platformTenant = await prisma.tenant.create({
+      data: {
+        name: 'Platform Administration',
+        slug: 'platform',
+      },
+    });
+  }
+
+  const targetTenantId = platformTenant.id;
+  const passwordHash = await hashPasswordFn(password);
+  const verifiedAt = new Date();
+
+  const newUser = await prisma.user.create({
+    data: {
+      email,
+      name,
+      passwordHash,
+      role: 'SUPER_ADMIN',
+      isActive: true,
+      createdAt: verifiedAt,
+      emailVerifiedAt: verifiedAt,
+      tenantId: targetTenantId,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      tenantId: targetTenantId,
+      userId: newUser.id,
+      action: 'platform.super_admin_bootstrapped',
+      entityType: 'User',
+      entityId: newUser.id,
+      metadata: {
+        email: newUser.email,
+        action: 'created_new_super_admin',
+        timestamp: new Date().toISOString(),
+      },
+    },
+  });
+
+  return {
+    status: 'CREATED',
+    user: newUser,
+    tenant: platformTenant,
+  };
+}
+
 export async function bootstrap() {
-  const envStatus = loadBootstrapEnv();
+  loadBootstrapEnv();
   if (!process.env.DATABASE_URL) {
     console.error('❌ Configuration Error: DATABASE_URL is not defined in the environment or in services/api/.env.');
     console.error('   Please ensure a valid PostgreSQL connection string is configured in services/api/.env.');
@@ -165,139 +346,36 @@ export async function bootstrap() {
   }
 
   try {
-    // 1. Check if user already exists
-    const existingUser = await prisma.user.findFirst({
-      where: { email },
-      include: { tenant: true },
+    const result = await provisionOrPromoteSuperAdmin(prisma, {
+      email,
+      name,
+      password,
+      allowPromote,
+      updatePassword,
     });
 
-    if (existingUser) {
-      const targetTenantId = existingUser.tenantId;
+    if (result.status === 'ALREADY_EXISTS') {
+      console.log(`ℹ️   Account '${email}' is already a provisioned SUPER_ADMIN in tenant '${result.tenant?.name}' (${result.tenant?.slug}).`);
+      console.log('    Repeat execution completed safely without modifying existing credentials.');
+      console.log('    (To explicitly reset this account\'s password, re-run with --update-password)');
+      process.exit(0);
+    }
 
-      // Repeat execution: User is already a SUPER_ADMIN
-      if (existingUser.role === 'SUPER_ADMIN') {
-        if (!updatePassword) {
-          console.log(`ℹ️   Account '${email}' is already a provisioned SUPER_ADMIN in tenant '${existingUser.tenant.name}' (${existingUser.tenant.slug}).`);
-          console.log('    Repeat execution completed safely without modifying existing credentials.');
-          console.log('    (To explicitly reset this account\'s password, re-run with --update-password)');
-          process.exit(0);
-        }
+    if (result.status === 'PASSWORD_UPDATED') {
+      console.log(`✅ Successfully updated credentials for existing SUPER_ADMIN: ${email}`);
+      process.exit(0);
+    }
 
-        const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-        await prisma.user.update({
-          where: { id: existingUser.id },
-          data: { passwordHash, name: name || existingUser.name },
-        });
-
-        await prisma.auditLog.create({
-          data: {
-            tenantId: targetTenantId,
-            userId: existingUser.id,
-            action: 'platform.super_admin_credentials_updated',
-            entityType: 'User',
-            entityId: existingUser.id,
-            metadata: {
-              email: existingUser.email,
-              action: 'updated_super_admin_password',
-              timestamp: new Date().toISOString(),
-            },
-          },
-        });
-
-        console.log(`✅ Successfully updated credentials for existing SUPER_ADMIN: ${email}`);
-        process.exit(0);
-      }
-
-      // Existing user has another role (e.g. ADMIN, MANAGER, AGENT)
-      if (!allowPromote) {
-        console.error(`❌ Conflict Error: An account with email '${email}' already exists with role '${existingUser.role}' in tenant '${existingUser.tenant.name}' (${existingUser.tenant.slug}).`);
-        console.error('   Refusing to accidentally promote or overwrite an existing tenant account without explicit confirmation.');
-        console.error('   If you intend to elevate this existing user to platform SUPER_ADMIN, pass the --allow-promote flag.');
-        process.exit(1);
-      }
-
-      console.log(`⚠️   Explicit promotion confirmed for existing user in tenant '${existingUser.tenant.name}' (${existingUser.tenant.slug})`);
-      const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-
-      const updated = await prisma.user.update({
-        where: { id: existingUser.id },
-        data: {
-          role: 'SUPER_ADMIN',
-          passwordHash,
-          name: name || existingUser.name,
-          isActive: true,
-        },
-      });
-
-      // Audit log the promotion
-      await prisma.auditLog.create({
-        data: {
-          tenantId: targetTenantId,
-          userId: updated.id,
-          action: 'platform.super_admin_bootstrapped',
-          entityType: 'User',
-          entityId: updated.id,
-          metadata: {
-            email: updated.email,
-            action: 'promoted_existing_user',
-            previousRole: existingUser.role,
-            timestamp: new Date().toISOString(),
-          },
-        },
-      });
-
+    if (result.status === 'PROMOTED') {
+      console.log(`⚠️   Explicit promotion confirmed for existing user in tenant '${result.tenant?.name}' (${result.tenant?.slug})`);
       console.log(`✅ Successfully promoted existing user ${email} to SUPER_ADMIN!`);
-      console.log(`   User ID:   ${updated.id}`);
-      console.log(`   Tenant:    ${existingUser.tenant.name} (${existingUser.tenant.slug})`);
+      console.log(`   User ID:   ${result.user.id}`);
+      console.log(`   Tenant:    ${result.tenant?.name} (${result.tenant?.slug})`);
       console.log(`   Role:      SUPER_ADMIN`);
-    } else {
-      // 2. Provision dedicated platform tenant if needed
-      let platformTenant = await prisma.tenant.findUnique({
-        where: { slug: 'platform' },
-      });
-
-      if (!platformTenant) {
-        platformTenant = await prisma.tenant.create({
-          data: {
-            name: 'Platform Administration',
-            slug: 'platform',
-          },
-        });
-        console.log(`✔  Created dedicated platform management tenant (${platformTenant.id})`);
-      }
-
-      const targetTenantId = platformTenant.id;
-      const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-
-      const newUser = await prisma.user.create({
-        data: {
-          email,
-          name,
-          passwordHash,
-          role: 'SUPER_ADMIN',
-          isActive: true,
-          tenantId: targetTenantId,
-        },
-      });
-
-      await prisma.auditLog.create({
-        data: {
-          tenantId: targetTenantId,
-          userId: newUser.id,
-          action: 'platform.super_admin_bootstrapped',
-          entityType: 'User',
-          entityId: newUser.id,
-          metadata: {
-            email: newUser.email,
-            action: 'created_new_super_admin',
-            timestamp: new Date().toISOString(),
-          },
-        },
-      });
-
+    } else if (result.status === 'CREATED') {
       console.log(`✅ Successfully provisioned initial SUPER_ADMIN account: ${email}`);
-      console.log(`   User ID:   ${newUser.id}`);
-      console.log(`   Tenant:    ${platformTenant.name} (${platformTenant.slug})`);
+      console.log(`   User ID:   ${result.user.id}`);
+      console.log(`   Tenant:    ${result.tenant.name} (${result.tenant.slug})`);
       console.log(`   Role:      SUPER_ADMIN`);
     }
 

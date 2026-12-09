@@ -41,12 +41,8 @@ export class RateLimitGuard implements CanActivate {
       return true;
     }
 
-    // Determine client IP
-    const forwarded = req.headers['x-forwarded-for'];
-    const clientIp: string =
-      (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : '') ||
-      req.socket?.remoteAddress ||
-      'unknown-ip';
+    // Determine client IP without blindly trusting client-supplied forwarding headers.
+    const clientIp = this.resolveClientIp(req);
 
     // Route category and tier limits
     const routeConfig = this.resolveRouteConfig(url, context);
@@ -113,13 +109,22 @@ export class RateLimitGuard implements CanActivate {
       return override;
     }
 
-    // 2. Sensitive Auth endpoints: 20 requests / 60 seconds (brute-force defense while supporting multi-tab startup)
+    // 2. Sensitive Auth endpoints: brute-force defense
+    if (
+      url.includes('/api/auth/register') ||
+      url.includes('/api/auth/resend-verification')
+    ) {
+      return { limit: 10, ttlSeconds: 60 };
+    }
+
     if (
       url.includes('/api/auth/login') ||
       url.includes('/api/auth/refresh') ||
       url.includes('/api/auth/forgot-password') ||
       url.includes('/api/auth/reset-password') ||
-      url.includes('/api/auth/change-password')
+      url.includes('/api/auth/change-password') ||
+      url.includes('/api/auth/verify-email') ||
+      url.includes('/api/auth/accept-invitation')
     ) {
       return { limit: 20, ttlSeconds: 60 };
     }
@@ -139,6 +144,10 @@ export class RateLimitGuard implements CanActivate {
   }
 
   private getCategoryKey(url: string): string {
+    if (url.includes('/api/auth/register')) return 'auth_register';
+    if (url.includes('/api/auth/verify-email')) return 'auth_verify';
+    if (url.includes('/api/auth/resend-verification')) return 'auth_resend';
+    if (url.includes('/api/auth/accept-invitation')) return 'auth_accept_invite';
     if (url.includes('/api/auth/')) return 'auth';
     if (url.includes('/api/payments/')) return 'payment';
     if (url.includes('/api/notifications/')) return 'notif';
@@ -155,6 +164,53 @@ export class RateLimitGuard implements CanActivate {
         this.buckets.delete(key);
       }
     }
+  }
+
+  private resolveTrustedProxyHops(req: any): number {
+    const expressTrustProxy = req?.app?.get?.('trust proxy');
+    if (
+      typeof expressTrustProxy === 'number' &&
+      Number.isInteger(expressTrustProxy) &&
+      expressTrustProxy > 0
+    ) {
+      return expressTrustProxy;
+    }
+
+    const rawEnvHops = process.env.TRUST_PROXY_HOPS;
+    if (typeof rawEnvHops === 'string' && rawEnvHops.trim() !== '') {
+      const parsed = Number.parseInt(rawEnvHops.trim(), 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+
+    return 0;
+  }
+
+  private resolveClientIp(req: any): string {
+    const directPeerIp = req.socket?.remoteAddress || req.ip || 'unknown-ip';
+    const trustedHops = this.resolveTrustedProxyHops(req);
+
+    // Ignore arbitrary X-Forwarded-For headers unless proxy hops are explicitly trusted.
+    if (trustedHops <= 0) {
+      return directPeerIp;
+    }
+
+    const forwarded = req.headers?.['x-forwarded-for'];
+    const rawHeader = Array.isArray(forwarded) ? forwarded.join(',') : forwarded;
+    if (typeof rawHeader === 'string' && rawHeader.trim() !== '') {
+      const hops = rawHeader
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      if (hops.length > 0) {
+        // Pick from the right-most proxy boundary; leftmost values can be spoofed by clients.
+        const idx = Math.max(0, hops.length - trustedHops);
+        return hops[idx];
+      }
+    }
+
+    return req.ip || directPeerIp;
   }
 
   /** Reset in-memory rate limit buckets (primarily for isolated test suites) */

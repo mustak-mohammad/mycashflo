@@ -51,7 +51,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
-    // 1. Persistent, cross-instance user status and revocation check
+    // 1. Persistent, cross-instance user status, verification, and revocation check
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
       select: {
@@ -59,12 +59,17 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         role: true,
         tenantId: true,
         isActive: true,
+        emailVerifiedAt: true,
         tokensValidAfter: true,
       },
     });
 
     if (!user || !user.isActive) {
       throw new UnauthorizedException('User account is inactive or not found');
+    }
+
+    if (user.emailVerifiedAt === null) {
+      throw new UnauthorizedException('Email verification is required');
     }
 
     // 2. Validate JWT issuance timestamp against persistent tokensValidAfter (millisecond-accurate when iatMs is present; <= fallback closes same-second race for legacy payloads)

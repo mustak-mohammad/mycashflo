@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { UserRole } from '@prisma/client';
-import { CreateUserDto } from './dto/create-user.dto.js';
+import { AcceptInvitationDto } from '../auth/dto/accept-invitation.dto.js';
 import { UpdateUserDto } from './dto/update-user.dto.js';
 import { ChangePasswordDto } from '../auth/dto/change-password.dto.js';
 import { UsersService } from './users.service.js';
@@ -19,13 +19,12 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
 
   const validPasswords = ['ValidPass123', 'ValidPass!@#', 'MyCashFlo@2026'];
 
-  describe('DTO validation parity across CreateUserDto, UpdateUserDto, and ChangePasswordDto', () => {
+  describe('DTO validation parity across AcceptInvitationDto, UpdateUserDto, and ChangePasswordDto', () => {
     it.each(weakCases)('rejects password $label across all 3 DTOs', async ({ value }) => {
-      const createDto = plainToInstance(CreateUserDto, {
-        email: 'newuser@company.in',
+      const inviteDto = plainToInstance(AcceptInvitationDto, {
+        token: 'invite-token-value',
         name: 'New User',
         password: value,
-        role: UserRole.AGENT,
       });
       const updateDto = plainToInstance(UpdateUserDto, {
         password: value,
@@ -35,23 +34,22 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
         newPassword: value,
       });
 
-      const [createErrors, updateErrors, changeErrors] = await Promise.all([
-        validate(createDto),
+      const [inviteErrors, updateErrors, changeErrors] = await Promise.all([
+        validate(inviteDto),
         validate(updateDto),
         validate(changeDto),
       ]);
 
-      expect(createErrors.some((e) => e.property === 'password')).toBe(true);
+      expect(inviteErrors.some((e) => e.property === 'password')).toBe(true);
       expect(updateErrors.some((e) => e.property === 'password')).toBe(true);
       expect(changeErrors.some((e) => e.property === 'newPassword')).toBe(true);
     });
 
     it.each(validPasswords)('accepts strong password "%s" across all 3 DTOs', async (valid) => {
-      const createDto = plainToInstance(CreateUserDto, {
-        email: 'newuser@company.in',
+      const inviteDto = plainToInstance(AcceptInvitationDto, {
+        token: 'invite-token-value',
         name: 'New User',
         password: valid,
-        role: UserRole.AGENT,
       });
       const updateDto = plainToInstance(UpdateUserDto, {
         password: valid,
@@ -61,13 +59,13 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
         newPassword: valid,
       });
 
-      const [createErrors, updateErrors, changeErrors] = await Promise.all([
-        validate(createDto),
+      const [inviteErrors, updateErrors, changeErrors] = await Promise.all([
+        validate(inviteDto),
         validate(updateDto),
         validate(changeDto),
       ]);
 
-      expect(createErrors).toHaveLength(0);
+      expect(inviteErrors).toHaveLength(0);
       expect(updateErrors).toHaveLength(0);
       expect(changeErrors).toHaveLength(0);
     });
@@ -101,23 +99,18 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
       service = new UsersService(mockPrisma, mockAuditLogs);
     });
 
-    it.each(weakCases)(
-      'UsersService.create rejects weak password ($label) before hashing or DB write',
-      async ({ value }) => {
-        mockPrisma.user.findFirst.mockResolvedValueOnce(null);
+    it('UsersService.create direct-creation bypass is disabled with ForbiddenException', async () => {
+      await expect(
+        service.create(adminActor, {
+          email: 'agent@company.in',
+          name: 'Agent One',
+          password: 'ValidPassword@2026',
+          role: UserRole.AGENT,
+        }),
+      ).rejects.toThrow(ForbiddenException);
 
-        await expect(
-          service.create(adminActor, {
-            email: 'agent@company.in',
-            name: 'Agent One',
-            password: value,
-            role: UserRole.AGENT,
-          }),
-        ).rejects.toThrow(BadRequestException);
-
-        expect(mockPrisma.user.create).not.toHaveBeenCalled();
-      },
-    );
+      expect(mockPrisma.user.create).not.toHaveBeenCalled();
+    });
 
     it.each(weakCases)(
       'UsersService.update rejects weak password ($label) before hashing or DB write',
@@ -137,30 +130,32 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
       },
     );
 
-    it('UsersService.create hashes valid password and never exposes password in return value or audit logs', async () => {
-      mockPrisma.user.findFirst.mockResolvedValueOnce(null);
-      mockPrisma.user.create.mockResolvedValueOnce({
-        id: 'created-1',
+    it('UsersService.update hashes valid password and never exposes password in return value or audit logs', async () => {
+      const plainSecret = 'StrongPass!99';
+      mockPrisma.user.findFirst.mockResolvedValueOnce({
+        id: 'target-1',
+        tenantId: 'tenant-1',
+        role: UserRole.AGENT,
+        isActive: true,
+      });
+      mockPrisma.user.update.mockResolvedValueOnce({
+        id: 'target-1',
         email: 'agent@company.in',
         name: 'Agent One',
         role: UserRole.AGENT,
         isActive: true,
-        createdAt: new Date(),
+        updatedAt: new Date(),
       });
 
-      const plainSecret = 'StrongPass!99';
-      const result = await service.create(adminActor, {
-        email: 'agent@company.in',
-        name: 'Agent One',
+      const result = await service.update('target-1', adminActor, {
         password: plainSecret,
-        role: UserRole.AGENT,
       });
 
       expect(result).not.toHaveProperty('password');
       expect(result).not.toHaveProperty('passwordHash');
-      const createArgs = mockPrisma.user.create.mock.calls[0][0];
-      expect(createArgs.data.passwordHash).toMatch(/^\$2[aby]\$/);
-      expect(createArgs.data.passwordHash).not.toBe(plainSecret);
+      const updateArgs = mockPrisma.user.update.mock.calls[0][0];
+      expect(updateArgs.data.passwordHash).toMatch(/^\$2[aby]\$/);
+      expect(updateArgs.data.passwordHash).not.toBe(plainSecret);
 
       const auditSerialized = JSON.stringify(mockAuditLogs.log.mock.calls[0][0]);
       expect(auditSerialized).not.toContain(plainSecret);

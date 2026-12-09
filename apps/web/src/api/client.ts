@@ -68,7 +68,12 @@ apiClient.interceptors.response.use(
 
     const requestUrl = originalRequest.url || ''
     const isPublicRecoveryRoute =
-      requestUrl.includes('/auth/forgot-password') || requestUrl.includes('/auth/reset-password')
+      requestUrl.includes('/auth/forgot-password') ||
+      requestUrl.includes('/auth/reset-password') ||
+      requestUrl.includes('/auth/register') ||
+      requestUrl.includes('/auth/verify-email') ||
+      requestUrl.includes('/auth/resend-verification') ||
+      requestUrl.includes('/auth/accept-invitation')
     const isAuthRoute =
       requestUrl.includes('/auth/login') ||
       requestUrl.includes('/auth/refresh') ||

@@ -10,17 +10,30 @@ export interface UserItem {
   updatedAt: string
 }
 
-export interface CreateUserInput {
-  email: string
-  password: string
-  name: string
-  role: 'ADMIN' | 'MANAGER' | 'AGENT'
-}
-
 export interface UpdateUserInput {
   name?: string
   role?: 'ADMIN' | 'MANAGER' | 'AGENT'
   isActive?: boolean
+}
+
+export interface WorkspaceInvitationItem {
+  id: string
+  email: string
+  name: string | null
+  role: 'AGENT' | 'MANAGER'
+  expiresAt: string
+  acceptedAt?: string | null
+  revokedAt?: string | null
+  createdAt: string
+  status: 'PENDING' | 'ACCEPTED' | 'REVOKED' | 'EXPIRED'
+  emailDeliverySent?: boolean
+  emailDeliverySimulated?: boolean
+}
+
+export interface CreateInvitationInput {
+  email: string
+  name?: string
+  role: 'AGENT' | 'MANAGER'
 }
 
 export const usersApi = {
@@ -28,12 +41,20 @@ export const usersApi = {
     const res = await apiClient.get<UserItem[]>('/users')
     return res.data
   },
-  create: async (data: CreateUserInput): Promise<UserItem> => {
-    const res = await apiClient.post<UserItem>('/users', data)
-    return res.data
-  },
   update: async (id: string, data: UpdateUserInput): Promise<UserItem> => {
     const res = await apiClient.patch<UserItem>(`/users/${id}`, data)
+    return res.data
+  },
+  listInvitations: async (): Promise<WorkspaceInvitationItem[]> => {
+    const res = await apiClient.get<WorkspaceInvitationItem[]>('/users/invitations')
+    return res.data
+  },
+  createInvitation: async (data: CreateInvitationInput): Promise<WorkspaceInvitationItem> => {
+    const res = await apiClient.post<WorkspaceInvitationItem>('/users/invitations', data)
+    return res.data
+  },
+  revokeInvitation: async (id: string): Promise<{ id: string; status: string }> => {
+    const res = await apiClient.delete<{ id: string; status: string }>(`/users/invitations/${id}`)
     return res.data
   },
 }

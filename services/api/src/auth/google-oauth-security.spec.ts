@@ -145,8 +145,8 @@ describe('Google OAuth & Auth Fallback Security Hardening', () => {
     vi.restoreAllMocks();
   });
 
-  describe('Google OAuth Mock-Token Restrictions', () => {
-    it('1. always rejects tokens beginning with mock_ in production and issues no JWT', async () => {
+  describe('Disabled Legacy Google OAuth Bypass Restrictions', () => {
+    it('1. rejects legacy Google tokens in production without issuing JWTs or creating tenants', async () => {
       process.env.NODE_ENV = 'production';
       envValues.NODE_ENV = 'production';
       const service = createService();
@@ -156,9 +156,8 @@ describe('Google OAuth & Auth Fallback Security Hardening', () => {
           idToken: 'mock_google_token_123',
           email: 'admin@democorp.in',
         }),
-      ).rejects.toThrow(new UnauthorizedException('Mock Google authentication is forbidden in production'));
+      ).rejects.toThrow(UnauthorizedException);
 
-      // Also reject uppercase / leading-space variants
       await expect(
         service.googleAuth({
           idToken: '  MOCK_google_token_456',
@@ -167,10 +166,12 @@ describe('Google OAuth & Auth Fallback Security Hardening', () => {
       ).rejects.toThrow(UnauthorizedException);
 
       expect(mockJwt.sign).not.toHaveBeenCalled();
+      expect(mockPrisma.tenant.create).not.toHaveBeenCalled();
+      expect(mockPrisma.user.create).not.toHaveBeenCalled();
       expect(storedTokens).toHaveLength(0);
     });
 
-    it('2. never allows ALLOW_DEV_MOCK_AUTH=true to override production restriction', async () => {
+    it('2. blocks legacy Google auth even when ALLOW_DEV_MOCK_AUTH=true', async () => {
       process.env.NODE_ENV = 'production';
       process.env.ALLOW_DEV_MOCK_AUTH = 'true';
       envValues.NODE_ENV = 'production';
@@ -183,13 +184,13 @@ describe('Google OAuth & Auth Fallback Security Hardening', () => {
           idToken: 'mock_google_token_override_attempt',
           email: 'admin@democorp.in',
         }),
-      ).rejects.toThrow(new UnauthorizedException('Mock Google authentication is forbidden in production'));
+      ).rejects.toThrow(UnauthorizedException);
 
       expect(mockJwt.sign).not.toHaveBeenCalled();
       expect(storedTokens).toHaveLength(0);
     });
 
-    it('3. rejects mock tokens by default in non-production when ALLOW_DEV_MOCK_AUTH is disabled/unset', async () => {
+    it('3. rejects legacy Google mock tokens in non-production when disabled', async () => {
       process.env.NODE_ENV = 'development';
       envValues.NODE_ENV = 'development';
       envValues.ALLOW_DEV_MOCK_AUTH = undefined;
@@ -203,142 +204,81 @@ describe('Google OAuth & Auth Fallback Security Hardening', () => {
         }),
       ).rejects.toThrow(UnauthorizedException);
 
-      envValues.ALLOW_DEV_MOCK_AUTH = 'false';
-      await expect(
-        service.googleAuth({
-          idToken: 'mock_google_token_explicit_false',
-          email: 'admin@democorp.in',
-        }),
-      ).rejects.toThrow(UnauthorizedException);
-
       expect(mockJwt.sign).not.toHaveBeenCalled();
     });
 
-    it('4. accepts mock token ONLY in explicitly enabled non-production environment and still blocks SUPER_ADMIN', async () => {
+    it('4. blocks mock tokens even in local development and blocks SUPER_ADMIN impersonation', async () => {
       process.env.NODE_ENV = 'development';
       envValues.NODE_ENV = 'development';
       envValues.ALLOW_DEV_MOCK_AUTH = 'true';
 
       const service = createService();
 
-      const result = await service.googleAuth({
-        idToken: 'mock_google_token_dev',
-        email: 'admin@democorp.in',
-        name: 'Priya Sharma',
-      });
+      await expect(
+        service.googleAuth({
+          idToken: 'mock_google_token_dev',
+          email: 'admin@democorp.in',
+          name: 'Priya Sharma',
+        }),
+      ).rejects.toThrow(UnauthorizedException);
 
-      expect(result.user.email).toBe('admin@democorp.in');
-      expect(result.tokens.accessToken).toBeDefined();
-      expect(result.tokens.refreshToken).toBeDefined();
-      expect(mockJwt.sign).toHaveBeenCalledTimes(2);
-
-      // Even in enabled dev mode, mock auth cannot impersonate SUPER_ADMIN
       await expect(
         service.googleAuth({
           idToken: 'mock_superadmin_attempt',
           email: 'superadmin@mycashflo.internal',
         }),
-      ).rejects.toThrow(
-        new UnauthorizedException('Mock authentication cannot be used for Super Admin accounts'),
-      );
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(mockJwt.sign).not.toHaveBeenCalled();
+      expect(storedTokens).toHaveLength(0);
     });
   });
 
-  describe('Legitimate Google OAuth Verification Flow', () => {
-    it('5. rejects invalid real Google ID tokens returned as non-OK by Google tokeninfo', async () => {
+  describe('Legacy Google OAuth Verification Endpoint Disabled', () => {
+    it('5. rejects invalid Google ID tokens cleanly without network calls or token issuance', async () => {
       process.env.NODE_ENV = 'production';
       envValues.NODE_ENV = 'production';
-
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: false,
-        status: 400,
-      } as any);
+      globalThis.fetch = vi.fn();
 
       const service = createService();
       await expect(
         service.googleAuth({ idToken: 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.invalid.sig' }),
-      ).rejects.toThrow(new UnauthorizedException('Invalid Google ID token'));
+      ).rejects.toThrow(UnauthorizedException);
 
+      expect(globalThis.fetch).not.toHaveBeenCalled();
       expect(mockJwt.sign).not.toHaveBeenCalled();
     });
 
-    it('6. rejects real Google tokens with unverified email, mismatched audience, or missing GOOGLE_CLIENT_ID in prod', async () => {
+    it('6. rejects real Google ID token payloads without ever issuing tokens or auto-provisioning', async () => {
       process.env.NODE_ENV = 'production';
       envValues.NODE_ENV = 'production';
       const service = createService();
-
-      // Case A: Unverified email
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          email: 'admin@democorp.in',
-          email_verified: false,
-          aud: 'real-client-id.apps.googleusercontent.com',
-        }),
-      } as any);
 
       await expect(
         service.googleAuth({ idToken: 'real.google.jwt.unverified' }),
-      ).rejects.toThrow(new UnauthorizedException('Google email is not verified'));
+      ).rejects.toThrow(UnauthorizedException);
 
-      // Case B: Audience mismatch
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          email: 'admin@democorp.in',
-          email_verified: 'true',
-          aud: 'attacker-other-app.apps.googleusercontent.com',
-        }),
-      } as any);
-
-      await expect(
-        service.googleAuth({ idToken: 'real.google.jwt.wrong_aud' }),
-      ).rejects.toThrow(new UnauthorizedException('Google token audience mismatch'));
-
-      // Case C: Placeholder/missing GOOGLE_CLIENT_ID in production fails closed
-      envValues.GOOGLE_CLIENT_ID = 'your_google_client_id.apps.googleusercontent.com';
-      await expect(
-        service.googleAuth({ idToken: 'real.google.jwt.no_client_id' }),
-      ).rejects.toThrow(new UnauthorizedException('Google OAuth is not configured on this server'));
+      expect(mockJwt.sign).not.toHaveBeenCalled();
+      expect(mockPrisma.tenant.create).not.toHaveBeenCalled();
+      expect(mockPrisma.user.create).not.toHaveBeenCalled();
     });
 
-    it('7. preserves legitimate Google OAuth login and new-tenant signup in production', async () => {
+    it('7. refuses to auto-provision new tenants or sign in existing users via disabled /auth/google', async () => {
       process.env.NODE_ENV = 'production';
       envValues.NODE_ENV = 'production';
       const service = createService();
 
-      // Existing user login
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          email: 'admin@democorp.in',
-          email_verified: true,
-          name: 'Priya Sharma',
-          aud: 'real-client-id.apps.googleusercontent.com',
-        }),
-      } as any);
+      await expect(
+        service.googleAuth({ idToken: 'valid.google.id.token' }),
+      ).rejects.toThrow(UnauthorizedException);
 
-      const loginResult = await service.googleAuth({ idToken: 'valid.google.id.token' });
-      expect(loginResult.user.email).toBe('admin@democorp.in');
-      expect(loginResult.user.role).toBe('ADMIN');
-      expect(loginResult.tokens.accessToken).toBeDefined();
+      await expect(
+        service.googleAuth({ idToken: 'valid.google.id.token.new' }),
+      ).rejects.toThrow(UnauthorizedException);
 
-      // New user signup
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          email: 'newfounder@acme.in',
-          email_verified: 'true',
-          name: 'Aarav Mehta',
-          aud: 'real-client-id.apps.googleusercontent.com',
-        }),
-      } as any);
-
-      const signupResult = await service.googleAuth({ idToken: 'valid.google.id.token.new' });
-      expect(signupResult.user.email).toBe('newfounder@acme.in');
-      expect(signupResult.user.role).toBe('ADMIN');
-      expect(signupResult.tokens.accessToken).toBeDefined();
-      expect(mockPrisma.tenant.create).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.tenant.create).not.toHaveBeenCalled();
+      expect(mockPrisma.user.create).not.toHaveBeenCalled();
+      expect(mockJwt.sign).not.toHaveBeenCalled();
     });
   });
 

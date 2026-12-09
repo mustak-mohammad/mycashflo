@@ -25,7 +25,6 @@ export default function LoginPage() {
     getPostLoginRedirect() ??
     undefined
   const [serverError, setServerError] = useState<string | null>(null)
-  const [showRegistrationNotice, setShowRegistrationNotice] = useState<boolean>(false)
   const [demoAccounts, setDemoAccounts] = useState<DevDemoAccount[]>([])
 
   useEffect(() => {
@@ -255,26 +254,12 @@ export default function LoginPage() {
             </div>
           )}
 
-          {/* Account access / registration notice */}
+          {/* Workspace signup link */}
           <div className="mt-6 text-center text-xs">
-            <span style={{ color: 'var(--text-muted)' }}>Don&apos;t have an account yet? </span>
-            <button
-              type="button"
-              onClick={() => setShowRegistrationNotice((prev) => !prev)}
-              aria-expanded={showRegistrationNotice}
-              className="text-indigo-400 font-semibold hover:underline cursor-pointer"
-            >
-              Request access
-            </button>
-            {showRegistrationNotice && (
-              <div
-                role="note"
-                className="mt-3 rounded-lg px-3 py-2.5 text-left text-xs text-slate-300 bg-slate-900/70 border border-slate-800"
-              >
-                Self-service email/password registration is not supported. Contact your workspace
-                administrator for an invitation.
-              </div>
-            )}
+            <span style={{ color: 'var(--text-muted)' }}>Don&apos;t have a workspace yet? </span>
+            <Link to="/register" className="text-indigo-400 font-semibold hover:underline">
+              Sign up
+            </Link>
           </div>
 
           <p className="mt-8 text-xs text-center" style={{ color: 'var(--text-muted)' }}>

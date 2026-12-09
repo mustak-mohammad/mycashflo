@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Body,
   UseGuards,
@@ -14,8 +15,8 @@ import { Roles } from '../auth/roles.decorator.js';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { UsersService } from './users.service.js';
-import { CreateUserDto } from './dto/create-user.dto.js';
 import { UpdateUserDto } from './dto/update-user.dto.js';
+import { CreateInvitationDto } from './dto/create-invitation.dto.js';
 import { UserRole } from '@prisma/client';
 
 @ApiTags('users')
@@ -32,18 +33,32 @@ export class UsersController {
     return this.usersService.findAll(user);
   }
 
+  @Get('invitations')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'List workspace invitations in current tenant (Admin only)' })
+  listInvitations(@CurrentUser() user: AuthUser) {
+    return this.usersService.listInvitations(user);
+  }
+
+  @Post('invitations')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'Create and dispatch a workspace invitation (Admin only, AGENT/MANAGER only)' })
+  createInvitation(@CurrentUser() user: AuthUser, @Body() dto: CreateInvitationDto) {
+    return this.usersService.createInvitation(user, dto);
+  }
+
+  @Delete('invitations/:id')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'Revoke a pending workspace invitation (Admin only)' })
+  revokeInvitation(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.usersService.revokeInvitation(id, user);
+  }
+
   @Get(':id')
   @Roles(UserRole.ADMIN)
   @ApiOperation({ summary: 'Get a user by ID in the current tenant (Admin only)' })
   findOne(@Param('id') id: string, @CurrentUser() user: AuthUser) {
     return this.usersService.findOne(id, user);
-  }
-
-  @Post()
-  @Roles(UserRole.ADMIN)
-  @ApiOperation({ summary: 'Create a new user within current tenant (Admin only)' })
-  create(@CurrentUser() user: AuthUser, @Body() dto: CreateUserDto) {
-    return this.usersService.create(user, dto);
   }
 
   @Patch(':id')

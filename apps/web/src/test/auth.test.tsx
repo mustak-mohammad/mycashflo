@@ -126,19 +126,12 @@ describe('Authentication, Login & /auth/me Session Restoration', () => {
     expect(localStorage.getItem(REFRESH_TOKEN_KEY)).toBe('jwt-refresh-1')
   })
 
-  it('does not expose misleading email sign-up mode and clearly states registration is unsupported', async () => {
-    const user = userEvent.setup()
+  it('exposes Sign up link to /register while keeping Google Sign-In hidden', () => {
     renderWithAuthRoutes('/login')
 
-    expect(screen.queryByRole('button', { name: /create workspace account/i })).not.toBeInTheDocument()
-    expect(screen.queryByText(/create your workspace/i)).not.toBeInTheDocument()
-
-    const requestAccessBtn = screen.getByRole('button', { name: /request access/i })
-    await user.click(requestAccessBtn)
-
-    expect(screen.getByRole('note')).toHaveTextContent(
-      /self-service email\/password registration is not supported/i,
-    )
+    expect(screen.queryByRole('button', { name: /continue with google/i })).not.toBeInTheDocument()
+    const signupLink = screen.getByRole('link', { name: /^sign up$/i })
+    expect(signupLink).toHaveAttribute('href', '/register')
     expect(screen.getByRole('button', { name: /sign in to workspace/i })).toBeInTheDocument()
     expect(mockedPost).not.toHaveBeenCalled()
   })

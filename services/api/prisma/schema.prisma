@@ -38,31 +38,74 @@ model Tenant {
   paymentOrderIntents      PaymentOrderIntent[]
   notificationOutbox       NotificationOutbox[]
   recordingPlaybackTickets RecordingPlaybackTicket[]
+  emailVerificationTokens  EmailVerificationToken[]
+  workspaceInvitations     WorkspaceInvitation[]
 }
 
 // ── Users ─────────────────────────────────────────────────────────────────────
 model User {
   id               String    @id @default(cuid())
-  email            String
+  email            String    @unique
   passwordHash     String
   name             String
   role             UserRole  @default(AGENT)
   isActive         Boolean   @default(true)
+  emailVerifiedAt  DateTime?
   tenantId         String
   tokensValidAfter DateTime?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  collectionCases CollectionCase[]
-  followUpTasks   FollowUpTask[]
-  callSessions    CallSession[]
+  tenant                   Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  collectionCases          CollectionCase[]
+  followUpTasks            FollowUpTask[]
+  callSessions             CallSession[]
   auditLogs                AuditLog[]
   createdPrompts           VoicePrompt[]
   recordingPlaybackTickets RecordingPlaybackTicket[]
+  emailVerificationTokens  EmailVerificationToken[]
+  sentInvitations          WorkspaceInvitation[]     @relation("InvitedByUser")
 
-  @@unique([email, tenantId])
   @@index([tenantId])
+}
+
+// ── Email Verification Tokens (Public Signup) ─────────────────────────────────
+model EmailVerificationToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  tenantId  String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tenantId])
+  @@index([expiresAt])
+}
+
+// ── Workspace Invitations (Admin-Issued Team Onboarding) ──────────────────────
+model WorkspaceInvitation {
+  id              String    @id @default(cuid())
+  tokenHash       String    @unique
+  tenantId        String
+  invitedByUserId String
+  email           String
+  name            String?
+  role            UserRole  @default(AGENT)
+  expiresAt       DateTime
+  acceptedAt      DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invitedBy User   @relation("InvitedByUser", fields: [invitedByUserId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, email])
+  @@index([expiresAt])
 }
 
 enum UserRole {

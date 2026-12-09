@@ -16,6 +16,38 @@ import bcrypt from 'bcrypt';
 
 const prisma = new PrismaClient();
 
+export async function ensureDemoUser(
+  prismaClient: Pick<PrismaClient, 'user'>,
+  tenantId: string,
+  input: {
+    email: string;
+    password: string;
+    name: string;
+    role: 'ADMIN' | 'AGENT';
+  },
+  hashFn: (password: string) => Promise<string> = (pwd) => bcrypt.hash(pwd, 12),
+): Promise<boolean> {
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const existing = await prismaClient.user.findFirst({
+    where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+  });
+  if (existing) return false;
+  const now = new Date();
+  await prismaClient.user.create({
+    data: {
+      email: normalizedEmail,
+      passwordHash: await hashFn(input.password),
+      name: input.name,
+      role: input.role,
+      isActive: true,
+      createdAt: now,
+      emailVerifiedAt: now,
+      tenantId,
+    },
+  });
+  return true;
+}
+
 async function main() {
   console.log('🌱  Seeding myCashflo database…');
 
@@ -25,31 +57,9 @@ async function main() {
     // A previous seed can be interrupted after creating the tenant but before
     // creating its demo accounts. Recover only those missing users so a local
     // developer can still sign in without changing unrelated tenants/accounts.
-    const ensureUser = async (input: {
-      email: string;
-      password: string;
-      name: string;
-      role: 'ADMIN' | 'AGENT';
-    }) => {
-      const existing = await prisma.user.findFirst({
-        where: { email: input.email, tenantId: existingTenant.id },
-      });
-      if (existing) return false;
-      await prisma.user.create({
-        data: {
-          email: input.email,
-          passwordHash: await bcrypt.hash(input.password, 12),
-          name: input.name,
-          role: input.role,
-          tenantId: existingTenant.id,
-        },
-      });
-      return true;
-    };
-
     const [adminCreated, agentCreated] = await Promise.all([
-      ensureUser({ email: 'admin@democorp.in', password: 'Admin@1234', name: 'Priya Sharma', role: 'ADMIN' }),
-      ensureUser({ email: 'agent@democorp.in', password: 'Agent@1234', name: 'Rahul Verma', role: 'AGENT' }),
+      ensureDemoUser(prisma, existingTenant.id, { email: 'admin@democorp.in', password: 'Admin@1234', name: 'Priya Sharma', role: 'ADMIN' }),
+      ensureDemoUser(prisma, existingTenant.id, { email: 'agent@democorp.in', password: 'Agent@1234', name: 'Rahul Verma', role: 'AGENT' }),
     ]);
 
     console.log(
@@ -71,6 +81,7 @@ async function main() {
     bcrypt.hash('Admin@1234', 12),
     bcrypt.hash('Agent@1234', 12),
   ]);
+  const userVerifiedAt = new Date();
 
   const [admin, agent] = await Promise.all([
     prisma.user.create({
@@ -79,6 +90,9 @@ async function main() {
         passwordHash: adminHash,
         name: 'Priya Sharma',
         role: 'ADMIN',
+        isActive: true,
+        createdAt: userVerifiedAt,
+        emailVerifiedAt: userVerifiedAt,
         tenantId: tenant.id,
       },
     }),
@@ -88,6 +102,9 @@ async function main() {
         passwordHash: agentHash,
         name: 'Rahul Verma',
         role: 'AGENT',
+        isActive: true,
+        createdAt: userVerifiedAt,
+        emailVerifiedAt: userVerifiedAt,
         tenantId: tenant.id,
       },
     }),
@@ -139,6 +156,8 @@ async function main() {
   console.log('   Agent: agent@democorp.in  /  Agent@1234');
 }
 
-main()
-  .catch((e) => { console.error(e); process.exit(1); })
-  .finally(() => prisma.$disconnect());
+if (!process.env.VITEST) {
+  main()
+    .catch((e) => { console.error(e); process.exit(1); })
+    .finally(() => prisma.$disconnect());
+}

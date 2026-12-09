@@ -21,6 +21,7 @@ export interface ValidatedEnvironment {
   AUTOMATED_REMINDERS_ENABLED?: string;
   REMINDERS_TEST_MODE?: string;
   WHATSAPP_TEST_RECIPIENT?: string;
+  TRUST_PROXY_HOPS?: string;
   [key: string]: unknown;
 }
 
@@ -267,7 +268,18 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   }
 
-  // 19. PASSWORD_RESET_EMAIL_ENABLED & FRONTEND_URL (dedicated password recovery email configuration)
+  // 19. AUTH_EMAIL_DELIVERY_ENABLED, PASSWORD_RESET_EMAIL_ENABLED & FRONTEND_URL
+  const authEmailFlag =
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== undefined &&
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== null &&
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== ''
+      ? String(config.AUTH_EMAIL_DELIVERY_ENABLED).trim().toLowerCase()
+      : undefined;
+
+  if (authEmailFlag !== undefined && authEmailFlag !== 'true' && authEmailFlag !== 'false') {
+    errors.push('AUTH_EMAIL_DELIVERY_ENABLED must be "true" or "false"');
+  }
+
   const passwordResetEmailEnabled =
     config.PASSWORD_RESET_EMAIL_ENABLED !== undefined &&
     config.PASSWORD_RESET_EMAIL_ENABLED !== null &&
@@ -284,6 +296,9 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
       errors.push('PASSWORD_RESET_EMAIL_ENABLED must be "true" or "false"');
     }
   }
+
+  const dedicatedAuthEmailEnabled =
+    authEmailFlag !== undefined ? authEmailFlag === 'true' : passwordResetEmailEnabled === 'true';
 
   let hasValidHttpsFrontendOrigin = false;
   if (
@@ -310,12 +325,17 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   }
 
-  if (isProd && passwordResetEmailEnabled === 'true') {
+  if (isProd && dedicatedAuthEmailEnabled) {
     const rawResendKey = config.RESEND_API_KEY;
     const resendKeyStr = typeof rawResendKey === 'string' ? rawResendKey.trim() : '';
-    if (!resendKeyStr || isPlaceholderVal(resendKeyStr) || !resendKeyStr.startsWith('re_')) {
+    if (
+      !resendKeyStr ||
+      isPlaceholderVal(resendKeyStr) ||
+      resendKeyStr === 're_your_resend_api_key' ||
+      !resendKeyStr.startsWith('re_')
+    ) {
       errors.push(
-        'RESEND_API_KEY is required (valid live re_ key) in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+        'RESEND_API_KEY is required (valid live re_ key) in production when auth email delivery is enabled',
       );
     }
 
@@ -374,6 +394,21 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   } else if (isProd) {
     errors.push('INTEGRATION_ENCRYPTION_KEY is required in production to protect stored credentials');
+  }
+
+  // 21. TRUST_PROXY_HOPS (optional non-negative integer; defaults to 0 so X-Forwarded-For is ignored)
+  const rawTrustProxyHops = config.TRUST_PROXY_HOPS;
+  if (rawTrustProxyHops !== undefined && rawTrustProxyHops !== null) {
+    const trustProxyStr =
+      typeof rawTrustProxyHops === 'string' || typeof rawTrustProxyHops === 'number'
+        ? String(rawTrustProxyHops).trim()
+        : null;
+    if (trustProxyStr !== '') {
+      const parsedHops = trustProxyStr !== null ? Number.parseInt(trustProxyStr, 10) : NaN;
+      if (trustProxyStr === null || !/^\d+$/.test(trustProxyStr) || parsedHops < 0 || parsedHops > 10) {
+        errors.push('TRUST_PROXY_HOPS must be an integer between 0 and 10');
+      }
+    }
   }
 
   if (errors.length > 0) {

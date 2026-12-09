@@ -20,4 +20,20 @@ export const authApi = {
         newPassword,
       })
       .then((r) => r.data),
+  register: (dto: { companyName: string; name: string; email: string; password: string }) =>
+    apiClient
+      .post<{ success: boolean; message: string }>('/auth/register', dto)
+      .then((r) => r.data),
+  verifyEmail: (token: string) =>
+    apiClient
+      .post<{ success: boolean; message: string }>('/auth/verify-email', { token })
+      .then((r) => r.data),
+  resendVerification: (email: string) =>
+    apiClient
+      .post<{ success: boolean; message: string }>('/auth/resend-verification', { email })
+      .then((r) => r.data),
+  acceptInvitation: (dto: { token: string; name: string; password: string }) =>
+    apiClient
+      .post<{ success: boolean; message: string }>('/auth/accept-invitation', dto)
+      .then((r) => r.data),
 }

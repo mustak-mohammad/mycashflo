@@ -12,7 +12,11 @@ async function bootstrap() {
 
   const config = app.get(ConfigService);
   const port = config.get<number>('PORT') ?? 3000;
-  const webOrigin = config.get<string>('WEB_ORIGIN') ?? 'http://localhost:5173';
+  const trustProxyHopsRaw = config.get<string>('TRUST_PROXY_HOPS');
+  const trustProxyHops = trustProxyHopsRaw ? Number.parseInt(trustProxyHopsRaw, 10) : 0;
+  if (Number.isInteger(trustProxyHops) && trustProxyHops > 0) {
+    app.getHttpAdapter().getInstance().set('trust proxy', trustProxyHops);
+  }
 
   // Global prefix
   app.setGlobalPrefix('api');
