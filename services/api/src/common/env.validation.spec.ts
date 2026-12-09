@@ -188,4 +188,12 @@ describe('validateEnvironment - Startup Environment Validation', () => {
       'SIP_OUTBOUND_CALLER_ID must be a valid E.164 phone number starting with +',
     );
   });
+
+  it('should validate optional TRUST_RAILWAY_X_REAL_IP flag', () => {
+    expect(validateEnvironment({ ...validConfig, TRUST_RAILWAY_X_REAL_IP: 'true' }).TRUST_RAILWAY_X_REAL_IP).toBe('true');
+    expect(validateEnvironment({ ...validConfig, TRUST_RAILWAY_X_REAL_IP: 'false' }).TRUST_RAILWAY_X_REAL_IP).toBe('false');
+    expect(() =>
+      validateEnvironment({ ...validConfig, TRUST_RAILWAY_X_REAL_IP: '1' }),
+    ).toThrow('TRUST_RAILWAY_X_REAL_IP must be "true" or "false"');
+  });
 });

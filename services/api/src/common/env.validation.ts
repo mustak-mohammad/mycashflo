@@ -21,7 +21,7 @@ export interface ValidatedEnvironment {
   AUTOMATED_REMINDERS_ENABLED?: string;
   REMINDERS_TEST_MODE?: string;
   WHATSAPP_TEST_RECIPIENT?: string;
-  TRUST_PROXY_HOPS?: string;
+  TRUST_RAILWAY_X_REAL_IP?: string;
   [key: string]: unknown;
 }
 
@@ -396,17 +396,16 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     errors.push('INTEGRATION_ENCRYPTION_KEY is required in production to protect stored credentials');
   }
 
-  // 21. TRUST_PROXY_HOPS (optional non-negative integer; defaults to 0 so X-Forwarded-For is ignored)
-  const rawTrustProxyHops = config.TRUST_PROXY_HOPS;
-  if (rawTrustProxyHops !== undefined && rawTrustProxyHops !== null) {
-    const trustProxyStr =
-      typeof rawTrustProxyHops === 'string' || typeof rawTrustProxyHops === 'number'
-        ? String(rawTrustProxyHops).trim()
+  // 21. TRUST_RAILWAY_X_REAL_IP (optional boolean flag; defaults to false so forwarding headers are ignored)
+  const rawTrustRailwayXRealIp = config.TRUST_RAILWAY_X_REAL_IP;
+  if (rawTrustRailwayXRealIp !== undefined && rawTrustRailwayXRealIp !== null) {
+    const flagStr =
+      typeof rawTrustRailwayXRealIp === 'string' || typeof rawTrustRailwayXRealIp === 'boolean'
+        ? String(rawTrustRailwayXRealIp).trim().toLowerCase()
         : null;
-    if (trustProxyStr !== '') {
-      const parsedHops = trustProxyStr !== null ? Number.parseInt(trustProxyStr, 10) : NaN;
-      if (trustProxyStr === null || !/^\d+$/.test(trustProxyStr) || parsedHops < 0 || parsedHops > 10) {
-        errors.push('TRUST_PROXY_HOPS must be an integer between 0 and 10');
+    if (flagStr !== '') {
+      if (flagStr !== 'true' && flagStr !== 'false') {
+        errors.push('TRUST_RAILWAY_X_REAL_IP must be "true" or "false"');
       }
     }
   }

@@ -6,8 +6,11 @@ import {
   HttpStatus,
   SetMetadata,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { ConfigService } from '@nestjs/config';
+import * as net from 'net';
 
 export const THROTTLE_CONFIG_KEY = 'rate_limit_throttle_config';
 
@@ -29,7 +32,10 @@ export class RateLimitGuard implements CanActivate {
   private readonly buckets = new Map<string, BucketEntry>();
   private lastPruneTime = Date.now();
 
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    @Optional() private readonly config?: ConfigService,
+  ) {}
 
   canActivate(context: ExecutionContext): boolean {
     const req = context.switchToHttp().getRequest();
@@ -182,51 +188,69 @@ export class RateLimitGuard implements CanActivate {
     }
   }
 
-  private resolveTrustedProxyHops(req: any): number {
-    const expressTrustProxy = req?.app?.get?.('trust proxy');
-    if (
-      typeof expressTrustProxy === 'number' &&
-      Number.isInteger(expressTrustProxy) &&
-      expressTrustProxy > 0
-    ) {
-      return expressTrustProxy;
+  private isRailwayXRealIpTrusted(): boolean {
+    const raw =
+      this.config?.get<string>('TRUST_RAILWAY_X_REAL_IP') ??
+      process.env.TRUST_RAILWAY_X_REAL_IP;
+    if (typeof raw !== 'string') {
+      return false;
+    }
+    return raw.trim().toLowerCase() === 'true';
+  }
+
+  private extractSingleXRealIpHeader(req: any): string | null {
+    // Inspect rawHeaders first so duplicate X-Real-IP headers are rejected before Node merges them.
+    if (Array.isArray(req?.rawHeaders)) {
+      const matches: string[] = [];
+      for (let i = 0; i < req.rawHeaders.length - 1; i += 2) {
+        if (String(req.rawHeaders[i]).toLowerCase() === 'x-real-ip') {
+          matches.push(String(req.rawHeaders[i + 1]));
+        }
+      }
+      if (matches.length !== 1) {
+        return null;
+      }
+      return matches[0];
     }
 
-    const rawEnvHops = process.env.TRUST_PROXY_HOPS;
-    if (typeof rawEnvHops === 'string' && rawEnvHops.trim() !== '') {
-      const parsed = Number.parseInt(rawEnvHops.trim(), 10);
-      if (Number.isInteger(parsed) && parsed > 0) {
-        return parsed;
+    const headers = req?.headers;
+    if (!headers || typeof headers !== 'object') {
+      return null;
+    }
+
+    const headerMatches: unknown[] = [];
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === 'x-real-ip') {
+        headerMatches.push(val);
       }
     }
 
-    return 0;
+    if (headerMatches.length !== 1 || typeof headerMatches[0] !== 'string') {
+      return null;
+    }
+
+    return headerMatches[0];
   }
 
   private resolveClientIp(req: any): string {
-    const directPeerIp = req.socket?.remoteAddress || req.ip || 'unknown-ip';
-    const trustedHops = this.resolveTrustedProxyHops(req);
+    const directPeerIp = req?.socket?.remoteAddress || 'unknown-ip';
 
-    // Ignore arbitrary X-Forwarded-For headers unless proxy hops are explicitly trusted.
-    if (trustedHops <= 0) {
+    // Unless explicitly opted into Railway edge X-Real-IP mode, ignore all forwarding headers.
+    if (!this.isRailwayXRealIpTrusted()) {
       return directPeerIp;
     }
 
-    const forwarded = req.headers?.['x-forwarded-for'];
-    const rawHeader = Array.isArray(forwarded) ? forwarded.join(',') : forwarded;
-    if (typeof rawHeader === 'string' && rawHeader.trim() !== '') {
-      const hops = rawHeader
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter(Boolean);
-      if (hops.length > 0) {
-        // Pick from the right-most proxy boundary; leftmost values can be spoofed by clients.
-        const idx = Math.max(0, hops.length - trustedHops);
-        return hops[idx];
-      }
+    const candidate = this.extractSingleXRealIpHeader(req);
+    if (!candidate) {
+      return directPeerIp;
     }
 
-    return req.ip || directPeerIp;
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.includes(',') || /\s/.test(trimmed) || net.isIP(trimmed) === 0) {
+      return directPeerIp;
+    }
+
+    return trimmed;
   }
 
   /** Reset in-memory rate limit buckets (primarily for isolated test suites) */
