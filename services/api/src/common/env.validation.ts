@@ -1,3 +1,4 @@
+import * as net from 'net';
 import { parseIntegrationEncryptionKey } from './secret-encryption.util.js';
 
 /**
@@ -8,6 +9,162 @@ import { parseIntegrationEncryptionKey } from './secret-encryption.util.js';
  * without EVER leaking secret values into error messages or logs.
  */
 
+const LOCAL_HTTP_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const UNVERIFIED_OR_PLACEHOLDER_DOMAINS = new Set([
+  'resend.dev',
+  'example.com',
+  'example.org',
+  'example.net',
+  'localhost',
+]);
+const EMAIL_ADDR_SYNTAX_REGEX = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+export function isPlaceholderEnvValue(val: unknown): boolean {
+  if (typeof val !== 'string') return true;
+  const t = val.trim().toLowerCase();
+  return (
+    !t ||
+    t.includes('placeholder') ||
+    t.startsWith('your_') ||
+    t.includes('mock') ||
+    t.includes('test_dummy') ||
+    t === 'changeme' ||
+    t === 're_your_resend_api_key'
+  );
+}
+
+export function isPlaceholderOrSimulationResendApiKey(val: unknown): boolean {
+  if (typeof val !== 'string') return true;
+  const t = val.trim().toLowerCase();
+  return (
+    !t ||
+    t.startsWith('mock_') ||
+    t.startsWith('sim_') ||
+    t.startsWith('your_') ||
+    t.startsWith('re_mock_') ||
+    t.startsWith('re_sim_') ||
+    t.startsWith('re_your_') ||
+    t.startsWith('re_placeholder') ||
+    t.startsWith('re_test_dummy') ||
+    t.includes('placeholder') ||
+    t.includes('test_dummy') ||
+    t === 're_your_resend_api_key' ||
+    t === 'changeme'
+  );
+}
+
+export function isValidLiveResendApiKey(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (!trimmed.startsWith('re_') || trimmed.length < 10) return false;
+  return !isPlaceholderOrSimulationResendApiKey(trimmed);
+}
+
+export function parseAndValidateEmailSender(raw: unknown): { email: string; domain: string } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+
+  let emailPart = trimmed;
+  if (trimmed.includes('<') || trimmed.includes('>')) {
+    const match = trimmed.match(/^([^<>]+)<([^<>]+)>$/);
+    if (!match) return null;
+    const displayName = match[1].trim();
+    if (!displayName) return null;
+    emailPart = match[2].trim();
+  }
+
+  if (!EMAIL_ADDR_SYNTAX_REGEX.test(emailPart)) {
+    return null;
+  }
+
+  const atIdx = emailPart.lastIndexOf('@');
+  const domain = emailPart.slice(atIdx + 1).toLowerCase();
+  if (!domain || domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) {
+    return null;
+  }
+
+  return { email: emailPart, domain };
+}
+
+export function isUnverifiedOrPlaceholderSender(raw: unknown, isProd: boolean): boolean {
+  const parsed = parseAndValidateEmailSender(raw);
+  if (!parsed) return true;
+  if (!isProd) return false;
+
+  const { email, domain } = parsed;
+  if (isPlaceholderEnvValue(email)) return true;
+  if (UNVERIFIED_OR_PLACEHOLDER_DOMAINS.has(domain)) return true;
+  if (
+    domain.endsWith('.resend.dev') ||
+    domain.endsWith('.local') ||
+    domain.endsWith('.test') ||
+    domain.endsWith('.internal')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function validateFrontendUrl(
+  raw: unknown,
+  isProd: boolean,
+): { normalizedBaseUrl: string } | { error: string } {
+  if (typeof raw !== 'string') {
+    return { error: 'FRONTEND_URL must be a valid URL' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\s]/.test(trimmed)) {
+    return { error: 'FRONTEND_URL must be a valid URL' };
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { error: 'FRONTEND_URL must not contain credentials, query strings, or hash fragments' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { error: 'FRONTEND_URL must be a valid URL' };
+  }
+
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { error: 'FRONTEND_URL must not contain credentials, query strings, or hash fragments' };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const unbracketedHostname = hostname.replace(/^\[|\]$/g, '');
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+
+  if (isProd) {
+    if (protocol !== 'https:') {
+      return { error: 'FRONTEND_URL must use https:// in production' };
+    }
+    if (
+      !hostname ||
+      LOCAL_HTTP_HOSTS.has(hostname) ||
+      net.isIP(unbracketedHostname) !== 0 ||
+      !hostname.includes('.')
+    ) {
+      return { error: 'FRONTEND_URL must have a valid public hostname in production' };
+    }
+    if (cleanPath !== '') {
+      return { error: 'FRONTEND_URL must not contain a non-root path in production' };
+    }
+  } else if (
+    protocol !== 'https:' &&
+    !(protocol === 'http:' && (LOCAL_HTTP_HOSTS.has(hostname) || net.isIP(unbracketedHostname) !== 0))
+  ) {
+    return { error: 'FRONTEND_URL must use https:// (or http://localhost in non-production)' };
+  } else if (!hostname) {
+    return { error: 'FRONTEND_URL must be a valid URL' };
+  }
+
+  return { normalizedBaseUrl: `${parsed.origin}${cleanPath}` };
+}
+
 export interface ValidatedEnvironment {
   DATABASE_URL: string;
   DIRECT_DATABASE_URL?: string;
@@ -15,7 +172,12 @@ export interface ValidatedEnvironment {
   JWT_REFRESH_SECRET: string;
   PORT?: number;
   WEB_ORIGIN?: string;
+  FRONTEND_URL?: string;
   NODE_ENV?: string;
+  AUTH_EMAIL_DELIVERY_ENABLED?: string;
+  PASSWORD_RESET_EMAIL_ENABLED?: string;
+  PASSWORD_RESET_EMAIL_FROM?: string;
+  EMAIL_FROM?: string;
   OUTBOUND_CALLS_ENABLED?: string;
   ENABLE_OUTBOUND_CALLS?: string;
   AUTOMATED_REMINDERS_ENABLED?: string;
@@ -27,6 +189,8 @@ export interface ValidatedEnvironment {
 
 export function validateEnvironment(config: Record<string, unknown>): ValidatedEnvironment {
   const errors: string[] = [];
+  const nodeEnv = String(config.NODE_ENV || '').trim().toLowerCase();
+  const isProd = nodeEnv === 'production';
 
   // 1. DATABASE_URL
   const dbUrl = config.DATABASE_URL;
@@ -73,28 +237,48 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   }
 
-  // 5. RESEND_API_KEY (optional, but if provided must be a valid key format)
-  if (config.RESEND_API_KEY !== undefined && config.RESEND_API_KEY !== null && config.RESEND_API_KEY !== '') {
-    const resendKey = String(config.RESEND_API_KEY).trim();
-    if (!resendKey.startsWith('re_') && !resendKey.startsWith('mock_') && !resendKey.startsWith('sim_')) {
+  // 5. RESEND_API_KEY (optional when features are disabled; reject simulation prefixes in production)
+  if (
+    config.RESEND_API_KEY !== undefined &&
+    config.RESEND_API_KEY !== null &&
+    String(config.RESEND_API_KEY).trim() !== ''
+  ) {
+    const resendKey = typeof config.RESEND_API_KEY === 'string' ? config.RESEND_API_KEY.trim() : '';
+    if (isProd) {
+      if (!resendKey.startsWith('re_')) {
+        errors.push('RESEND_API_KEY must be a valid live Resend API key starting with re_ in production');
+      }
+    } else if (!resendKey.startsWith('re_') && !resendKey.startsWith('mock_') && !resendKey.startsWith('sim_')) {
       errors.push('RESEND_API_KEY must be a valid Resend API key starting with re_');
     }
   }
 
-  // 6. EMAIL_FROM (optional, must be formatted email if provided)
+  // 6. EMAIL_FROM & PASSWORD_RESET_EMAIL_FROM (optional unless feature enabled in production, must be valid syntax if provided)
   if (config.EMAIL_FROM !== undefined && config.EMAIL_FROM !== null && config.EMAIL_FROM !== '') {
-    const fromStr = String(config.EMAIL_FROM).trim();
-    if (!fromStr.includes('@')) {
+    if (!parseAndValidateEmailSender(config.EMAIL_FROM)) {
       errors.push('EMAIL_FROM must be a valid email address or "Sender Name <email@example.com>"');
     }
   }
 
-  // 7. EMAIL_TEST_RECIPIENT (optional, must be valid email if provided)
-  if (config.EMAIL_TEST_RECIPIENT !== undefined && config.EMAIL_TEST_RECIPIENT !== null && config.EMAIL_TEST_RECIPIENT !== '') {
-    const testRecip = String(config.EMAIL_TEST_RECIPIENT).trim();
-    if (!testRecip.includes('@')) {
-      errors.push('EMAIL_TEST_RECIPIENT must be a valid email address');
+  if (
+    config.PASSWORD_RESET_EMAIL_FROM !== undefined &&
+    config.PASSWORD_RESET_EMAIL_FROM !== null &&
+    String(config.PASSWORD_RESET_EMAIL_FROM).trim() !== ''
+  ) {
+    if (!parseAndValidateEmailSender(config.PASSWORD_RESET_EMAIL_FROM)) {
+      errors.push(
+        'PASSWORD_RESET_EMAIL_FROM must be a valid email address or "Sender Name <email@example.com>"',
+      );
     }
+  }
+
+  // 7. EMAIL_TEST_RECIPIENT (optional; whitespace-only behaves as unset)
+  const trimmedTestRecipient =
+    config.EMAIL_TEST_RECIPIENT !== undefined && config.EMAIL_TEST_RECIPIENT !== null
+      ? String(config.EMAIL_TEST_RECIPIENT).trim()
+      : '';
+  if (trimmedTestRecipient !== '' && !trimmedTestRecipient.includes('@')) {
+    errors.push('EMAIL_TEST_RECIPIENT must be a valid email address');
   }
 
   // 8. AUTOMATED_REMINDERS_ENABLED (optional, boolean string 'true' or 'false')
@@ -219,20 +403,7 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
   }
 
   // 18. PAYMENT_SIMULATION_MODE & Razorpay Test Mode Configuration Safety
-  const nodeEnv = String(config.NODE_ENV || '').trim().toLowerCase();
-  const isProd = nodeEnv === 'production';
-  const isPlaceholderVal = (val: unknown) => {
-    if (typeof val !== 'string') return true;
-    const t = val.trim().toLowerCase();
-    return (
-      !t ||
-      t.includes('placeholder') ||
-      t.startsWith('your_') ||
-      t.includes('mock') ||
-      t.includes('test_dummy') ||
-      t === 'changeme'
-    );
-  };
+  const isPlaceholderVal = isPlaceholderEnvValue;
 
   if (
     config.PAYMENT_SIMULATION_MODE !== undefined &&
@@ -268,19 +439,25 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     }
   }
 
-  // 19. AUTH_EMAIL_DELIVERY_ENABLED, PASSWORD_RESET_EMAIL_ENABLED & FRONTEND_URL
+  // 19. Separate Auth Email Flags (AUTH_EMAIL_DELIVERY_ENABLED, PASSWORD_RESET_EMAIL_ENABLED), Sender & FRONTEND_URL
   const authEmailFlag =
     config.AUTH_EMAIL_DELIVERY_ENABLED !== undefined &&
     config.AUTH_EMAIL_DELIVERY_ENABLED !== null &&
     config.AUTH_EMAIL_DELIVERY_ENABLED !== ''
       ? String(config.AUTH_EMAIL_DELIVERY_ENABLED).trim().toLowerCase()
-      : undefined;
+      : 'false';
 
-  if (authEmailFlag !== undefined && authEmailFlag !== 'true' && authEmailFlag !== 'false') {
-    errors.push('AUTH_EMAIL_DELIVERY_ENABLED must be "true" or "false"');
+  if (
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== undefined &&
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== null &&
+    config.AUTH_EMAIL_DELIVERY_ENABLED !== ''
+  ) {
+    if (authEmailFlag !== 'true' && authEmailFlag !== 'false') {
+      errors.push('AUTH_EMAIL_DELIVERY_ENABLED must be "true" or "false"');
+    }
   }
 
-  const passwordResetEmailEnabled =
+  const passwordResetEmailFlag =
     config.PASSWORD_RESET_EMAIL_ENABLED !== undefined &&
     config.PASSWORD_RESET_EMAIL_ENABLED !== null &&
     config.PASSWORD_RESET_EMAIL_ENABLED !== ''
@@ -292,13 +469,25 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     config.PASSWORD_RESET_EMAIL_ENABLED !== null &&
     config.PASSWORD_RESET_EMAIL_ENABLED !== ''
   ) {
-    if (passwordResetEmailEnabled !== 'true' && passwordResetEmailEnabled !== 'false') {
+    if (passwordResetEmailFlag !== 'true' && passwordResetEmailFlag !== 'false') {
       errors.push('PASSWORD_RESET_EMAIL_ENABLED must be "true" or "false"');
     }
   }
 
-  const dedicatedAuthEmailEnabled =
-    authEmailFlag !== undefined ? authEmailFlag === 'true' : passwordResetEmailEnabled === 'true';
+  const signupEmailEnabled = authEmailFlag === 'true';
+  const passwordResetEmailEnabled = passwordResetEmailFlag === 'true';
+  const anyAuthEmailEnabled = signupEmailEnabled || passwordResetEmailEnabled;
+  const globalEmailDeliveryEnabled =
+    String(config.EMAIL_DELIVERY_ENABLED || '').trim().toLowerCase() === 'true';
+  const remindersTestEmailEnabled =
+    String(config.REMINDERS_TEST_EMAIL_DELIVERY_ENABLED || '').trim().toLowerCase() === 'true';
+  const remindersTestModeEnabled =
+    String(config.REMINDERS_TEST_MODE || '').trim().toLowerCase() === 'true';
+  const anyResendEmailEnabled =
+    anyAuthEmailEnabled ||
+    globalEmailDeliveryEnabled ||
+    remindersTestEmailEnabled ||
+    remindersTestModeEnabled;
 
   let hasValidHttpsFrontendOrigin = false;
   if (
@@ -306,37 +495,61 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
     config.FRONTEND_URL !== null &&
     String(config.FRONTEND_URL).trim() !== ''
   ) {
-    try {
-      const parsed = new URL(String(config.FRONTEND_URL).trim());
-      if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-        errors.push('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
-      } else if (isProd && parsed.protocol.toLowerCase() !== 'https:') {
-        errors.push('FRONTEND_URL must use https:// in production');
-      } else if (
-        parsed.protocol.toLowerCase() !== 'https:' &&
-        parsed.protocol.toLowerCase() !== 'http:'
-      ) {
-        errors.push('FRONTEND_URL must start with https:// or http://');
-      } else if (parsed.protocol.toLowerCase() === 'https:') {
-        hasValidHttpsFrontendOrigin = true;
-      }
-    } catch {
-      errors.push('FRONTEND_URL must be a valid URL');
+    const urlCheck = validateFrontendUrl(String(config.FRONTEND_URL), isProd);
+    if ('error' in urlCheck) {
+      errors.push(urlCheck.error);
+    } else {
+      hasValidHttpsFrontendOrigin = urlCheck.normalizedBaseUrl.startsWith('https://');
     }
   }
 
-  if (isProd && dedicatedAuthEmailEnabled) {
-    const rawResendKey = config.RESEND_API_KEY;
-    const resendKeyStr = typeof rawResendKey === 'string' ? rawResendKey.trim() : '';
-    if (
-      !resendKeyStr ||
-      isPlaceholderVal(resendKeyStr) ||
-      resendKeyStr === 're_your_resend_api_key' ||
-      !resendKeyStr.startsWith('re_')
-    ) {
+  if (isProd && anyResendEmailEnabled && !isValidLiveResendApiKey(config.RESEND_API_KEY)) {
+    errors.push(
+      'RESEND_API_KEY is required (valid live re_ key) in production when email delivery is enabled',
+    );
+  }
+
+  if (isProd && anyAuthEmailEnabled) {
+    if (trimmedTestRecipient !== '') {
       errors.push(
-        'RESEND_API_KEY is required (valid live re_ key) in production when auth email delivery is enabled',
+        'EMAIL_TEST_RECIPIENT must be unset in production when auth email delivery is enabled so real-user emails are not suppressed',
       );
+    }
+
+    if (signupEmailEnabled) {
+      const hasEmailFrom =
+        config.EMAIL_FROM !== undefined &&
+        config.EMAIL_FROM !== null &&
+        String(config.EMAIL_FROM).trim() !== '';
+      if (!hasEmailFrom || isUnverifiedOrPlaceholderSender(config.EMAIL_FROM, true)) {
+        errors.push(
+          'EMAIL_FROM must be configured with a verified domain sender in production when AUTH_EMAIL_DELIVERY_ENABLED is "true"',
+        );
+      }
+    }
+
+    if (passwordResetEmailEnabled) {
+      const hasResetFromOverride =
+        config.PASSWORD_RESET_EMAIL_FROM !== undefined &&
+        config.PASSWORD_RESET_EMAIL_FROM !== null &&
+        String(config.PASSWORD_RESET_EMAIL_FROM).trim() !== '';
+      if (hasResetFromOverride) {
+        if (isUnverifiedOrPlaceholderSender(config.PASSWORD_RESET_EMAIL_FROM, true)) {
+          errors.push(
+            'PASSWORD_RESET_EMAIL_FROM must be configured with a verified domain sender in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+          );
+        }
+      } else {
+        const hasFallbackFrom =
+          config.EMAIL_FROM !== undefined &&
+          config.EMAIL_FROM !== null &&
+          String(config.EMAIL_FROM).trim() !== '';
+        if (!hasFallbackFrom || isUnverifiedOrPlaceholderSender(config.EMAIL_FROM, true)) {
+          errors.push(
+            'PASSWORD_RESET_EMAIL_FROM or fallback EMAIL_FROM must be configured with a verified domain sender in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+          );
+        }
+      }
     }
 
     const hasFrontendUrl =
@@ -354,30 +567,20 @@ export function validateEnvironment(config: Record<string, unknown>): ValidatedE
 
       let singleOriginValid = false;
       if (origins.length === 1) {
-        try {
-          const parsedOrigin = new URL(origins[0]);
-          if (
-            parsedOrigin.protocol.toLowerCase() === 'https:' &&
-            !parsedOrigin.username &&
-            !parsedOrigin.password &&
-            !parsedOrigin.search &&
-            !parsedOrigin.hash
-          ) {
-            singleOriginValid = true;
-          }
-        } catch {
-          singleOriginValid = false;
+        const originCheck = validateFrontendUrl(origins[0], true);
+        if ('normalizedBaseUrl' in originCheck && originCheck.normalizedBaseUrl.startsWith('https://')) {
+          singleOriginValid = true;
         }
       }
 
       if (!singleOriginValid) {
         errors.push(
-          'A valid HTTPS FRONTEND_URL or unambiguous single HTTPS WEB_ORIGIN is required in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+          'A valid HTTPS FRONTEND_URL or unambiguous single HTTPS WEB_ORIGIN is required in production when auth email delivery is enabled',
         );
       }
     } else if (!hasValidHttpsFrontendOrigin) {
       errors.push(
-        'FRONTEND_URL must be a valid HTTPS origin in production when PASSWORD_RESET_EMAIL_ENABLED is "true"',
+        'FRONTEND_URL must be a valid HTTPS origin in production when auth email delivery is enabled',
       );
     }
   }

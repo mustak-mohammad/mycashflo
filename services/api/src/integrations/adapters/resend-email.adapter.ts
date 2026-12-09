@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import * as crypto from 'crypto';
+import { isValidLiveResendApiKey } from '../../common/env.validation.js';
 import type {
   EmailProviderAdapter,
   SendEmailInput,
@@ -63,9 +64,22 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
     const deliveryEnabled =
       globalDeliveryEnabled || (scopedTestDeliveryEnabled && isAuthorizedTestSend);
 
-    const apiKey = config?.apiKey || process.env.RESEND_API_KEY;
-    const fromAddress = config?.from || process.env.EMAIL_FROM || 'myCashflo <onboarding@resend.dev>';
-    const testRecipient = config?.testRecipient || process.env.EMAIL_TEST_RECIPIENT;
+    const rawApiKey =
+      config?.apiKey !== undefined ? config.apiKey : process.env.RESEND_API_KEY;
+    const apiKey =
+      typeof rawApiKey === 'string' && rawApiKey.trim() !== '' ? rawApiKey.trim() : undefined;
+    const rawFrom =
+      config?.from !== undefined ? config.from : process.env.EMAIL_FROM;
+    const fromAddress =
+      typeof rawFrom === 'string' && rawFrom.trim() !== ''
+        ? rawFrom.trim()
+        : 'myCashflo <onboarding@resend.dev>';
+    const rawTestRecipient =
+      config?.testRecipient !== undefined ? config.testRecipient : process.env.EMAIL_TEST_RECIPIENT;
+    const testRecipient =
+      typeof rawTestRecipient === 'string' && rawTestRecipient.trim() !== ''
+        ? rawTestRecipient.trim()
+        : undefined;
 
     // Validate recipient email syntax
     const cleanTo = (input.to || '').trim();
@@ -107,6 +121,8 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
     }
 
     // ── Live Delivery Path ───────────────────────────────────────────────────
+    const isProd = (process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+
     if (!apiKey) {
       this.logger.warn(
         'Email delivery is enabled, but RESEND_API_KEY is not configured. Set RESEND_API_KEY in environment or tenant integration config.',
@@ -130,21 +146,48 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
       };
     }
 
-    // Test-Recipient Guard: In non-production or when EMAIL_TEST_RECIPIENT is set,
-    // strictly enforce that messages are ONLY dispatched to the configured test recipient.
-    const isProd = process.env.NODE_ENV === 'production';
+    if (isProd && !isValidLiveResendApiKey(apiKey)) {
+      this.logger.warn(
+        'Email delivery rejected in production: RESEND_API_KEY must be a valid live key.',
+      );
+      return {
+        messageId: `msg_bad_key_${Date.now()}`,
+        provider: 'RESEND',
+        status: 'FAILED',
+        outcomeClass: 'CONFIRMED_NOT_SENT',
+        isSimulated: false,
+        idempotencyForwarded: false,
+        idempotencyEnforcedByProvider: false,
+        idempotencyMechanism: 'NONE',
+        error: 'RESEND_API_KEY must be a valid live key in production.',
+        raw: {
+          invalidCredentials: true,
+          recipient: cleanTo,
+          subject: input.subject,
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    // Test-Recipient Guard:
+    // - In production when EMAIL_TEST_RECIPIENT is set: strictly require an exact case-insensitive match
+    //   to that configured recipient (no @resend.dev bypass).
+    // - In non-production: enforce EMAIL_TEST_RECIPIENT or *@resend.dev sandbox addresses.
     if (!isProd || testRecipient) {
       const allowedTarget = testRecipient?.trim().toLowerCase();
       const targetLower = cleanTo.toLowerCase();
 
-      const isAllowed =
-        (allowedTarget && targetLower === allowedTarget) ||
-        targetLower.endsWith('@resend.dev') ||
-        targetLower === 'delivered@resend.dev';
+      const isAllowed = isProd
+        ? Boolean(allowedTarget && targetLower === allowedTarget)
+        : Boolean(allowedTarget && targetLower === allowedTarget) ||
+          targetLower.endsWith('@resend.dev') ||
+          targetLower === 'delivered@resend.dev';
 
       if (!isAllowed) {
         this.logger.warn(
-          `[SAFETY GUARD] Outbound email to ${cleanTo} blocked. Real customer outreach is suppressed in non-production environments. Configured test recipient: ${allowedTarget || 'none'}`,
+          isProd
+            ? `[SAFETY GUARD] Outbound email to ${cleanTo} blocked in production. Target must strictly match configured EMAIL_TEST_RECIPIENT (${allowedTarget || 'none'}).`
+            : `[SAFETY GUARD] Outbound email to ${cleanTo} blocked. Real customer outreach is suppressed in non-production environments. Configured test recipient: ${allowedTarget || 'none'}`,
         );
         return {
           messageId: `msg_blocked_${Date.now()}`,
@@ -155,7 +198,9 @@ export class ResendEmailAdapter implements EmailProviderAdapter {
           idempotencyForwarded: false,
           idempotencyEnforcedByProvider: false,
           idempotencyMechanism: 'NONE',
-          error: `Safety Guard: Delivery to real customer address '${cleanTo}' is blocked in non-production. Target must match EMAIL_TEST_RECIPIENT (${allowedTarget || 'not set'}).`,
+          error: isProd
+            ? `Safety Guard: Delivery to '${cleanTo}' is blocked in production. Target must strictly match EMAIL_TEST_RECIPIENT (${allowedTarget || 'not set'}).`
+            : `Safety Guard: Delivery to real customer address '${cleanTo}' is blocked in non-production. Target must match EMAIL_TEST_RECIPIENT (${allowedTarget || 'not set'}).`,
         };
       }
     }

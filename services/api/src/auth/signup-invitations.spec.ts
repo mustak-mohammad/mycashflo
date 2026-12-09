@@ -1549,4 +1549,128 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
         .expect(409);
     }, 15000);
   });
+
+  it('8. decouples AUTH_EMAIL_DELIVERY_ENABLED from PASSWORD_RESET_EMAIL_ENABLED and recovers pending accounts when re-enabled', async () => {
+    const loggerWarnSpy = vi.spyOn(Logger.prototype, 'warn');
+
+    // Signup disabled even while PASSWORD_RESET_EMAIL_ENABLED=true -> pending account created, zero verification email sent
+    envValues.AUTH_EMAIL_DELIVERY_ENABLED = 'false';
+    envValues.PASSWORD_RESET_EMAIL_ENABLED = 'true';
+
+    const regRes = await authService.register({
+      companyName: 'Deferred Email Co',
+      name: 'Deferred Owner',
+      email: 'deferred@email.in',
+      password: 'DeferredPass@2026',
+    });
+    expect(regRes.success).toBe(true);
+    expect(mockResendAdapter.send).not.toHaveBeenCalled();
+    expect(loggerWarnSpy).toHaveBeenCalled();
+
+    const pendingUser = users.find((u) => u.email === 'deferred@email.in');
+    expect(pendingUser).toBeDefined();
+    expect(pendingUser.isActive).toBe(false);
+    expect(pendingUser.emailVerifiedAt).toBeNull();
+    await expect(
+      authService.login({ email: 'deferred@email.in', password: 'DeferredPass@2026' }),
+    ).rejects.toThrow('Email verification required before signing in');
+
+    // Verification email provider failure during resend leaves account inactive
+    verificationTokens.forEach((t) => {
+      t.createdAt = new Date(Date.now() - 61_000);
+    });
+    envValues.AUTH_EMAIL_DELIVERY_ENABLED = 'true';
+    mockResendAdapter.send.mockResolvedValueOnce({
+      messageId: 'msg_fail_verify_1',
+      provider: 'RESEND',
+      status: 'FAILED',
+      outcomeClass: 'PROVIDER_REJECTED',
+      isSimulated: false,
+      error: 'Resend rejected sender',
+    });
+
+    await authService.resendVerification({ email: 'deferred@email.in' });
+    expect(mockResendAdapter.send).toHaveBeenCalledTimes(1);
+    expect(pendingUser.isActive).toBe(false);
+    expect(pendingUser.emailVerifiedAt).toBeNull();
+
+    // Resend once cooldown elapses with healthy delivery sends verification link and activates account when verified
+    verificationTokens.forEach((t) => {
+      t.createdAt = new Date(Date.now() - 61_000);
+    });
+    mockResendAdapter.send.mockResolvedValueOnce({
+      messageId: 're_recover_ok_1',
+      provider: 'RESEND',
+      status: 'SENT',
+      outcomeClass: 'SENT',
+      isSimulated: false,
+    });
+
+    await authService.resendVerification({ email: 'deferred@email.in' });
+    expect(mockResendAdapter.send).toHaveBeenCalledTimes(2);
+    const recoveredToken = decodeURIComponent(
+      mockResendAdapter.send.mock.calls[1][0].text.match(/#token=([^\s]+)/)![1],
+    );
+    await authService.verifyEmail({ token: recoveredToken });
+    expect(pendingUser.isActive).toBe(true);
+    expect(pendingUser.emailVerifiedAt).toBeInstanceOf(Date);
+  });
+
+  it('9. keeps newly registered account inactive on register() provider failure when AUTH_EMAIL_DELIVERY_ENABLED=true and recovers via resendVerification', async () => {
+    const loggerWarnSpy = vi.spyOn(Logger.prototype, 'warn');
+    const loggerErrSpy = vi.spyOn(Logger.prototype, 'error');
+    envValues.AUTH_EMAIL_DELIVERY_ENABLED = 'true';
+
+    mockResendAdapter.send.mockResolvedValueOnce({
+      messageId: 'msg_reg_fail_1',
+      provider: 'RESEND',
+      status: 'FAILED',
+      outcomeClass: 'PROVIDER_REJECTED',
+      isSimulated: false,
+      error: 'Resend API rejected registration verification email',
+    });
+
+    const regRes = await authService.register({
+      companyName: 'Reg Failure Co',
+      name: 'Reg Failure Owner',
+      email: 'reg.fail@co.in',
+      password: 'RegFailurePass@2026',
+    });
+    expect(regRes).toEqual({
+      success: true,
+      message:
+        'If your registration can be completed, a verification link has been sent to your work email address.',
+    });
+    expect(mockResendAdapter.send).toHaveBeenCalledTimes(1);
+    expect(loggerErrSpy).toHaveBeenCalled();
+    expect(loggerWarnSpy).toHaveBeenCalled();
+
+    const failedUser = users.find((u) => u.email === 'reg.fail@co.in');
+    expect(failedUser).toBeDefined();
+    expect(failedUser.isActive).toBe(false);
+    expect(failedUser.emailVerifiedAt).toBeNull();
+
+    // Pending user recovers via resendVerification once cooldown elapses
+    verificationTokens
+      .filter((t) => t.userId === failedUser.id)
+      .forEach((t) => {
+        t.createdAt = new Date(Date.now() - 61_000);
+      });
+    mockResendAdapter.send.mockResolvedValueOnce({
+      messageId: 're_reg_recover_ok_1',
+      provider: 'RESEND',
+      status: 'SENT',
+      outcomeClass: 'SENT',
+      isSimulated: false,
+    });
+
+    await authService.resendVerification({ email: 'reg.fail@co.in' });
+    expect(mockResendAdapter.send).toHaveBeenCalledTimes(2);
+    const verifyTok = decodeURIComponent(
+      mockResendAdapter.send.mock.calls[1][0].text.match(/#token=([^\s]+)/)![1],
+    );
+    await authService.verifyEmail({ token: verifyTok });
+    expect(failedUser.isActive).toBe(true);
+    expect(failedUser.emailVerifiedAt).toBeInstanceOf(Date);
+  });
 });

@@ -196,4 +196,317 @@ describe('validateEnvironment - Startup Environment Validation', () => {
       validateEnvironment({ ...validConfig, TRUST_RAILWAY_X_REAL_IP: '1' }),
     ).toThrow('TRUST_RAILWAY_X_REAL_IP must be "true" or "false"');
   });
+
+  describe('Production Auth Email Configuration Validation', () => {
+    const prodBase = {
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgresql://user:pass@host/db?sslmode=require',
+      JWT_ACCESS_SECRET: 'prod_access_secret_at_least_16_chars',
+      JWT_REFRESH_SECRET: 'prod_refresh_secret_at_least_16_chars',
+      INTEGRATION_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      WEB_ORIGIN: 'https://app.mycashflo.com',
+    };
+
+    it('defaults both auth flags to disabled and does not require Resend when both are disabled', () => {
+      expect(() => validateEnvironment({ ...prodBase })).not.toThrow();
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          AUTH_EMAIL_DELIVERY_ENABLED: 'false',
+          PASSWORD_RESET_EMAIL_ENABLED: 'false',
+        }),
+      ).not.toThrow();
+    });
+
+    it('rejects invalid AUTH_EMAIL_DELIVERY_ENABLED and PASSWORD_RESET_EMAIL_ENABLED values', () => {
+      expect(() =>
+        validateEnvironment({ ...prodBase, AUTH_EMAIL_DELIVERY_ENABLED: 'yes' }),
+      ).toThrow('AUTH_EMAIL_DELIVERY_ENABLED must be "true" or "false"');
+
+      expect(() =>
+        validateEnvironment({ ...prodBase, PASSWORD_RESET_EMAIL_ENABLED: '1' }),
+      ).toThrow('PASSWORD_RESET_EMAIL_ENABLED must be "true" or "false"');
+    });
+
+    it('requires RESEND_API_KEY, EMAIL_FROM, and HTTPS FRONTEND_URL when AUTH_EMAIL_DELIVERY_ENABLED=true in production', () => {
+      // Missing EMAIL_FROM fails even if PASSWORD_RESET_EMAIL_FROM is set (no cross-contamination)
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          FRONTEND_URL: 'https://app.mycashflo.com/',
+          PASSWORD_RESET_EMAIL_FROM: 'Security <security@mycashflo.com>',
+        }),
+      ).toThrow(/EMAIL_FROM must be configured/);
+
+      // Succeeds when valid live key, verified EMAIL_FROM, and HTTPS FRONTEND_URL are set (reset stays false)
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+          FRONTEND_URL: 'https://app.mycashflo.com/',
+        }),
+      ).not.toThrow();
+    });
+
+    it('requires PASSWORD_RESET_EMAIL_FROM or fallback EMAIL_FROM when PASSWORD_RESET_EMAIL_ENABLED=true in production', () => {
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          PASSWORD_RESET_EMAIL_ENABLED: 'true',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          FRONTEND_URL: 'https://app.mycashflo.com',
+        }),
+      ).toThrow(/PASSWORD_RESET_EMAIL_FROM or fallback EMAIL_FROM/);
+
+      // Fails if explicit PASSWORD_RESET_EMAIL_FROM override is invalid even if EMAIL_FROM is valid
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          PASSWORD_RESET_EMAIL_ENABLED: 'true',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          FRONTEND_URL: 'https://app.mycashflo.com',
+          EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+          PASSWORD_RESET_EMAIL_FROM: 'bad-sender-format',
+        }),
+      ).toThrow(/PASSWORD_RESET_EMAIL_FROM/);
+
+      // Fallback to verified EMAIL_FROM succeeds
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          PASSWORD_RESET_EMAIL_ENABLED: 'true',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          FRONTEND_URL: 'https://app.mycashflo.com',
+          EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+        }),
+      ).not.toThrow();
+    });
+
+    it('rejects mock/sim/placeholder RESEND_API_KEY in production without leaking secret values and keeps parity for EMAIL_DELIVERY_ENABLED', () => {
+      const secretVal = 'mock_super_secret_key_999';
+      for (const badKey of [
+        secretVal,
+        'sim_secret_key_999',
+        're_your_resend_api_key',
+        're_placeholder_key_1234',
+        're_mock_key_123456',
+      ]) {
+        try {
+          validateEnvironment({
+            ...prodBase,
+            AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+            RESEND_API_KEY: badKey,
+            EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+            FRONTEND_URL: 'https://app.mycashflo.com',
+          });
+          expect.fail(`Expected validateEnvironment to fail for ${badKey}`);
+        } catch (err: any) {
+          expect(err.message).toContain('RESEND_API_KEY');
+          expect(err.message).not.toContain(badKey);
+        }
+      }
+
+      // Same live-key requirement applies to EMAIL_DELIVERY_ENABLED=true in production
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          EMAIL_DELIVERY_ENABLED: 'true',
+          RESEND_API_KEY: 're_your_resend_api_key',
+        }),
+      ).toThrow(/RESEND_API_KEY/);
+
+      // A genuine random live re_ key that happens to contain "mock" in its body must NOT be rejected
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+          RESEND_API_KEY: 're_9aMockXyZ1234567890',
+          EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+          FRONTEND_URL: 'https://app.mycashflo.com',
+        }),
+      ).not.toThrow();
+
+      // Placeholder key does NOT block startup when all email delivery features are disabled
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          RESEND_API_KEY: 're_your_resend_api_key',
+        }),
+      ).not.toThrow();
+    });
+
+    it('blocks non-empty EMAIL_TEST_RECIPIENT in production even if REMINDERS_TEST_MODE=true while treating whitespace-only as unset and keeping reminder-only test mode working', () => {
+      const enabledSignupProd = {
+        ...prodBase,
+        AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+        RESEND_API_KEY: 're_live_example_1234567890',
+        EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+        FRONTEND_URL: 'https://app.mycashflo.com',
+      };
+      const enabledResetProd = {
+        ...prodBase,
+        PASSWORD_RESET_EMAIL_ENABLED: 'true',
+        RESEND_API_KEY: 're_live_example_1234567890',
+        EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+        FRONTEND_URL: 'https://app.mycashflo.com',
+      };
+
+      // 1. Both auth flags false, test recipient set, REMINDERS_TEST_MODE=true -> requires live RESEND_API_KEY and passes when valid
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          EMAIL_DELIVERY_ENABLED: 'false',
+          AUTH_EMAIL_DELIVERY_ENABLED: 'false',
+          PASSWORD_RESET_EMAIL_ENABLED: 'false',
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'true',
+        }),
+      ).toThrow(/RESEND_API_KEY is required/);
+
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          EMAIL_DELIVERY_ENABLED: 'false',
+          AUTH_EMAIL_DELIVERY_ENABLED: 'false',
+          PASSWORD_RESET_EMAIL_ENABLED: 'false',
+          RESEND_API_KEY: 're_placeholder_key_1234',
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'true',
+        }),
+      ).toThrow(/RESEND_API_KEY is required/);
+
+      expect(() =>
+        validateEnvironment({
+          ...prodBase,
+          EMAIL_DELIVERY_ENABLED: 'false',
+          AUTH_EMAIL_DELIVERY_ENABLED: 'false',
+          PASSWORD_RESET_EMAIL_ENABLED: 'false',
+          RESEND_API_KEY: 're_live_example_1234567890',
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'true',
+        }),
+      ).not.toThrow();
+
+      // 2. Auth delivery enabled, test recipient set, REMINDERS_TEST_MODE=false -> rejects
+      expect(() =>
+        validateEnvironment({
+          ...enabledSignupProd,
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'false',
+        }),
+      ).toThrow(/EMAIL_TEST_RECIPIENT must be unset in production/);
+
+      // 3. Auth delivery enabled (signup or password reset), test recipient set, REMINDERS_TEST_MODE=true -> MUST STILL reject
+      expect(() =>
+        validateEnvironment({
+          ...enabledSignupProd,
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'true',
+        }),
+      ).toThrow(/EMAIL_TEST_RECIPIENT must be unset in production/);
+      expect(() =>
+        validateEnvironment({
+          ...enabledResetProd,
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+          REMINDERS_TEST_MODE: 'true',
+        }),
+      ).toThrow(/EMAIL_TEST_RECIPIENT must be unset in production/);
+
+      // 4. Auth delivery enabled, whitespace-only test recipient -> behaves as unset
+      expect(() =>
+        validateEnvironment({ ...enabledSignupProd, EMAIL_TEST_RECIPIENT: '   ' }),
+      ).not.toThrow();
+
+      // Non-production preserves test recipient cleanly
+      expect(() =>
+        validateEnvironment({
+          ...validConfig,
+          NODE_ENV: 'development',
+          AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+          EMAIL_TEST_RECIPIENT: 'delivered@resend.dev',
+        }),
+      ).not.toThrow();
+    });
+
+    it('validates FRONTEND_URL rules in production (rejects IPv4/IPv6 literals and non-root paths) and supports localhost/IPs in non-production', () => {
+      const enabledProd = {
+        ...prodBase,
+        AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+        RESEND_API_KEY: 're_live_example_1234567890',
+        EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
+      };
+
+      // Root URL and trailing slash accepted and normalized
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'https://app.mycashflo.com' }),
+      ).not.toThrow();
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'https://app.mycashflo.com/' }),
+      ).not.toThrow();
+
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'http://app.mycashflo.com' }),
+      ).toThrow('FRONTEND_URL must use https:// in production');
+
+      for (const badHostUrl of [
+        'https://localhost:5173',
+        'https://127.0.0.1',
+        'https://127.0.0.2',
+        'https://10.0.0.1',
+        'https://169.254.169.254',
+        'https://192.0.2.10',
+        'https://[::1]',
+        'https://[2001:db8::1]',
+      ]) {
+        expect(() =>
+          validateEnvironment({ ...enabledProd, FRONTEND_URL: badHostUrl }),
+        ).toThrow('FRONTEND_URL must have a valid public hostname in production');
+      }
+
+      for (const nonRootPathUrl of [
+        'https://app.mycashflo.com/v1',
+        'https://app.mycashflo.com/subpath/',
+      ]) {
+        expect(() =>
+          validateEnvironment({ ...enabledProd, FRONTEND_URL: nonRootPathUrl }),
+        ).toThrow('FRONTEND_URL must not contain a non-root path in production');
+      }
+
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'not-a-url' }),
+      ).toThrow('FRONTEND_URL must be a valid URL');
+
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'https://user:pass@app.mycashflo.com' }),
+      ).toThrow('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
+
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'https://app.mycashflo.com?foo=bar' }),
+      ).toThrow('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
+
+      expect(() =>
+        validateEnvironment({ ...enabledProd, FRONTEND_URL: 'https://app.mycashflo.com#section' }),
+      ).toThrow('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
+
+      // Localhost and IPv4/IPv6 dev URLs remain supported in non-production
+      for (const devUrl of [
+        'http://localhost:5173/',
+        'http://127.0.0.1:5173',
+        'http://[::1]:5173',
+      ]) {
+        expect(() =>
+          validateEnvironment({
+            ...validConfig,
+            NODE_ENV: 'development',
+            AUTH_EMAIL_DELIVERY_ENABLED: 'true',
+            FRONTEND_URL: devUrl,
+          }),
+        ).not.toThrow();
+      }
+    });
+  });
 });

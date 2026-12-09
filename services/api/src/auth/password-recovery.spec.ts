@@ -148,7 +148,7 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
       JWT_REFRESH_SECRET: REFRESH_SECRET,
       FRONTEND_URL: 'https://app.mycashflo.com',
       PASSWORD_RESET_EMAIL_ENABLED: 'true',
-      RESEND_API_KEY: 're_test_key_placeholder_123456',
+      RESEND_API_KEY: 're_live_example_1234567890',
       EMAIL_FROM: 'myCashflo <no-reply@mycashflo.com>',
     };
 
@@ -667,12 +667,32 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
         expect(err.message).not.toContain(secretMockKey);
       }
 
-      // Single unambiguous HTTPS WEB_ORIGIN + valid live RESEND_API_KEY succeeds
+      // Missing sender fails startup in production when PASSWORD_RESET_EMAIL_ENABLED is true
       expect(() =>
         validateEnvironment({
           ...validBase,
           RESEND_API_KEY: 're_live_example_1234567890',
           WEB_ORIGIN: 'https://app.mycashflo.com',
+        }),
+      ).toThrow(/PASSWORD_RESET_EMAIL_FROM or fallback EMAIL_FROM/);
+
+      // Unverified resend.dev sender fails startup in production
+      expect(() =>
+        validateEnvironment({
+          ...validBase,
+          RESEND_API_KEY: 're_live_example_1234567890',
+          WEB_ORIGIN: 'https://app.mycashflo.com',
+          EMAIL_FROM: 'myCashflo <onboarding@resend.dev>',
+        }),
+      ).toThrow(/verified domain sender/);
+
+      // Single unambiguous HTTPS WEB_ORIGIN + valid live RESEND_API_KEY + verified sender succeeds
+      expect(() =>
+        validateEnvironment({
+          ...validBase,
+          RESEND_API_KEY: 're_live_example_1234567890',
+          WEB_ORIGIN: 'https://app.mycashflo.com',
+          PASSWORD_RESET_EMAIL_FROM: 'myCashflo Security <security@mycashflo.com>',
         }),
       ).not.toThrow();
     });
@@ -905,6 +925,15 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
       } finally {
         await httpApp.close();
       }
+    });
+
+    it('suppresses password-reset emails when PASSWORD_RESET_EMAIL_ENABLED is false even if AUTH_EMAIL_DELIVERY_ENABLED is true', async () => {
+      envValues.AUTH_EMAIL_DELIVERY_ENABLED = 'true';
+      envValues.PASSWORD_RESET_EMAIL_ENABLED = 'false';
+
+      const res = await authService.forgotPassword({ email: 'mustak@abc.in' });
+      expect(res.success).toBe(true);
+      expect(mockResendAdapter.send).not.toHaveBeenCalled();
     });
   });
 });

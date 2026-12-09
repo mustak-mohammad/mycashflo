@@ -196,6 +196,222 @@ describe('ResendEmailAdapter', () => {
       expect(result.messageId).toMatch(/^msg_no_key_/);
     });
 
+    it('5b. should reject mock, simulation, or invalid RESEND_API_KEY in production without calling API, while accepting random re_ keys containing "mock"', async () => {
+      process.env.NODE_ENV = 'production';
+      const fetchSpy = vi.spyOn(global, 'fetch');
+
+      for (const badKey of [
+        'mock_prod_key_123456',
+        'sim_prod_key_123456',
+        're_your_resend_api_key',
+        're_placeholder_key_1234',
+        're_mock_key_123456',
+        'bad_prefix_key',
+      ]) {
+        const result = await adapter.send(
+          {
+            to: 'delivered@resend.dev',
+            subject: 'Test',
+            text: 'Test',
+          },
+          { deliveryEnabled: true, apiKey: badKey },
+        );
+
+        expect(result.status).toBe('FAILED');
+        expect(result.outcomeClass).toBe('CONFIRMED_NOT_SENT');
+        expect(result.isSimulated).toBe(false);
+        expect(result.error).not.toContain(badKey);
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Random live key whose body contains "mock" must succeed
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 're_live_mock_body_ok' }),
+      } as any);
+      const validRandomKeyRes = await adapter.send(
+        { to: 'founder@acme.in', subject: 'Test', text: 'Test' },
+        { deliveryEnabled: true, apiKey: 're_9aMockXyZ1234567890' },
+      );
+      expect(validRandomKeyRes.status).toBe('SENT');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('5c. handles unset, whitespace-only, and delivered@resend.dev EMAIL_TEST_RECIPIENT consistently in production', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.EMAIL_DELIVERY_ENABLED = 'true';
+      process.env.RESEND_API_KEY = 're_live_example_1234567890';
+
+      const fetchMock = vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 're_prod_real_user_1' }),
+      } as any);
+
+      // 1. Unset -> real user email allowed
+      delete process.env.EMAIL_TEST_RECIPIENT;
+      const unsetRes = await adapter.send({
+        to: 'founder@realcompany.in',
+        subject: 'Verify',
+        text: 'Verify link',
+      });
+      expect(unsetRes.status).toBe('SENT');
+
+      // 2. Whitespace-only -> behaves identically to unset (real user email allowed)
+      process.env.EMAIL_TEST_RECIPIENT = '   ';
+      const whitespaceRes = await adapter.send({
+        to: 'founder@realcompany.in',
+        subject: 'Verify',
+        text: 'Verify link',
+      });
+      expect(whitespaceRes.status).toBe('SENT');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // 3. Configured delivered@resend.dev -> blocks unrelated real user even in production
+      process.env.EMAIL_TEST_RECIPIENT = 'delivered@resend.dev';
+      const lockedRes = await adapter.send({
+        to: 'founder@realcompany.in',
+        subject: 'Verify',
+        text: 'Verify link',
+      });
+      expect(lockedRes.status).toBe('FAILED');
+      expect(lockedRes.outcomeClass).toBe('CONFIRMED_NOT_SENT');
+      expect(lockedRes.isSimulated).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Explicit config whitespace overrides process.env as unset
+      const overrideWhitespaceRes = await adapter.send(
+        { to: 'founder@realcompany.in', subject: 'Verify', text: 'Verify link' },
+        { deliveryEnabled: true, apiKey: 're_live_example_1234567890', testRecipient: '   ' },
+      );
+      expect(overrideWhitespaceRes.status).toBe('SENT');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('5d. preserves reminder test-mode behavior when auth email delivery flags are false', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.EMAIL_DELIVERY_ENABLED = 'false';
+      process.env.AUTH_EMAIL_DELIVERY_ENABLED = 'false';
+      process.env.PASSWORD_RESET_EMAIL_ENABLED = 'false';
+      process.env.REMINDERS_TEST_MODE = 'true';
+      process.env.RESEND_API_KEY = 're_live_example_1234567890';
+      process.env.EMAIL_TEST_RECIPIENT = 'delivered@resend.dev';
+
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 're_reminder_test_mode_ok' }),
+      } as any);
+
+      // Authorized reminder test send succeeds only to EMAIL_TEST_RECIPIENT
+      const allowedTestSend = await adapter.send({
+        to: 'delivered@resend.dev',
+        subject: '[TEST REMINDER] Invoice Due',
+        text: 'Test reminder',
+        isTest: true,
+      });
+      expect(allowedTestSend.status).toBe('SENT');
+      expect(allowedTestSend.isSimulated).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // Unrelated real customer address remains strictly blocked
+      const blockedCustomer = await adapter.send({
+        to: 'customer@realcompany.in',
+        subject: '[TEST REMINDER] Invoice Due',
+        text: 'Test reminder',
+        isTest: true,
+      });
+      expect(blockedCustomer.status).toBe('FAILED');
+      expect(blockedCustomer.isSimulated).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('5e. enforces strict exact case-insensitive EMAIL_TEST_RECIPIENT match in production without @resend.dev bypass while preserving non-production behavior', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.EMAIL_DELIVERY_ENABLED = 'true';
+      process.env.RESEND_API_KEY = 're_live_example_1234567890';
+      process.env.EMAIL_TEST_RECIPIENT = 'Delivered@Resend.Dev';
+
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 're_strict_allowlist_ok' }),
+      } as any);
+
+      // Exact match and case-insensitive match pass
+      const exactRes = await adapter.send({
+        to: 'delivered@resend.dev',
+        subject: 'Strict Test',
+        text: 'Exact match',
+      });
+      expect(exactRes.status).toBe('SENT');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const caseInsensitiveRes = await adapter.send({
+        to: 'DELIVERED@RESEND.DEV',
+        subject: 'Strict Test',
+        text: 'Case-insensitive match',
+      });
+      expect(caseInsensitiveRes.status).toBe('SENT');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // Different @resend.dev address must NOT bypass configured EMAIL_TEST_RECIPIENT in production
+      const otherResendRes = await adapter.send({
+        to: 'someone-else@resend.dev',
+        subject: 'Strict Test',
+        text: 'Other resend.dev recipient',
+      });
+      expect(otherResendRes.status).toBe('FAILED');
+      expect(otherResendRes.outcomeClass).toBe('CONFIRMED_NOT_SENT');
+      expect(otherResendRes.isSimulated).toBe(true);
+      expect(otherResendRes.error).toContain('strictly match EMAIL_TEST_RECIPIENT');
+
+      // Unrelated real customer address is blocked
+      const unrelatedCustomerRes = await adapter.send({
+        to: 'customer@realcompany.in',
+        subject: 'Strict Test',
+        text: 'Real customer',
+      });
+      expect(unrelatedCustomerRes.status).toBe('FAILED');
+      expect(unrelatedCustomerRes.outcomeClass).toBe('CONFIRMED_NOT_SENT');
+      expect(unrelatedCustomerRes.isSimulated).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // Even delivered@resend.dev is blocked when EMAIL_TEST_RECIPIENT is configured to another address
+      process.env.EMAIL_TEST_RECIPIENT = 'qa-allowlist@mycashflo.com';
+      const bypassAttemptRes = await adapter.send({
+        to: 'delivered@resend.dev',
+        subject: 'Strict Test',
+        text: 'Should not bypass custom allowlist',
+      });
+      expect(bypassAttemptRes.status).toBe('FAILED');
+      expect(bypassAttemptRes.isSimulated).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // Whitespace-only EMAIL_TEST_RECIPIENT in production behaves as unset (allows normal live delivery)
+      process.env.EMAIL_TEST_RECIPIENT = '   ';
+      const unsetLikeRes = await adapter.send({
+        to: 'founder@realcompany.in',
+        subject: 'Live Notice',
+        text: 'Normal live send',
+      });
+      expect(unsetLikeRes.status).toBe('SENT');
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+      // Non-production preserves existing *@resend.dev sandbox behavior
+      process.env.NODE_ENV = 'development';
+      process.env.EMAIL_TEST_RECIPIENT = 'qa-engineer@internal.test';
+      const nonProdResendDev = await adapter.send({
+        to: 'someone-else@resend.dev',
+        subject: 'Dev Sandbox',
+        text: 'Allowed in non-production',
+      });
+      expect(nonProdResendDev.status).toBe('SENT');
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    });
+
     it('6. should reject invalid recipient email syntax safely without calling API', async () => {
       const fetchSpy = vi.spyOn(global, 'fetch');
 

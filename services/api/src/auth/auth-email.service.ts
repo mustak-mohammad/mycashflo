@@ -1,6 +1,14 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ResendEmailAdapter } from '../integrations/adapters/resend-email.adapter.js';
+import {
+  isUnverifiedOrPlaceholderSender,
+  isValidLiveResendApiKey,
+  parseAndValidateEmailSender,
+  validateFrontendUrl,
+} from '../common/env.validation.js';
+
+export type AuthEmailFlow = 'password_reset' | 'email_verification' | 'workspace_invitation';
 
 export interface AuthEmailDeliveryResult {
   sent: boolean;
@@ -39,7 +47,7 @@ export interface SendInvitationEmailInput {
   tokenHashPrefix: string;
 }
 
-const LOCAL_HTTP_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const NON_PROD_DEV_SENDER = 'myCashflo <onboarding@resend.dev>';
 
 function escapeHtml(value: string): string {
   return value
@@ -55,14 +63,19 @@ function cleanSingleLine(value: string | null | undefined, fallback: string): st
   return cleaned || fallback;
 }
 
-function sanitizeSafeLogMessage(raw: string | undefined, secretToken: string): string {
+function sanitizeSafeLogMessage(raw: string | undefined, secretToken: string, apiKey?: string): string {
   if (!raw) return 'Unknown email delivery error';
   let sanitized = raw;
   if (secretToken) {
     sanitized = sanitized.split(secretToken).join('[REDACTED_TOKEN]');
     sanitized = sanitized.split(encodeURIComponent(secretToken)).join('[REDACTED_TOKEN]');
   }
-  return sanitized.replace(/https?:\/\/[^\s"'<>]+/gi, '[REDACTED_URL]');
+  if (apiKey) {
+    sanitized = sanitized.split(apiKey).join('[REDACTED_API_KEY]');
+  }
+  return sanitized
+    .replace(/re_[A-Za-z0-9_-]+/g, '[REDACTED_API_KEY]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[REDACTED_URL]');
 }
 
 @Injectable()
@@ -88,24 +101,69 @@ export class AuthEmailService {
   }
 
   /**
-   * Checks dedicated authentication email delivery flag.
-   * Deliberately separate from global EMAIL_DELIVERY_ENABLED and reminder settings.
+   * Controls signup verification and workspace invitation emails strictly via AUTH_EMAIL_DELIVERY_ENABLED.
+   * Never implicitly enabled by PASSWORD_RESET_EMAIL_ENABLED or global EMAIL_DELIVERY_ENABLED.
    */
-  isAuthEmailDeliveryEnabled(): boolean {
-    const authFlag = this.getConfigValue('AUTH_EMAIL_DELIVERY_ENABLED');
-    if (authFlag !== undefined) {
-      return authFlag.toLowerCase() === 'true';
-    }
+  isSignupEmailDeliveryEnabled(): boolean {
+    const authFlag = this.getConfigValue('AUTH_EMAIL_DELIVERY_ENABLED') ?? 'false';
+    return authFlag.toLowerCase() === 'true';
+  }
+
+  /**
+   * Controls password-reset emails strictly via PASSWORD_RESET_EMAIL_ENABLED.
+   * Never implicitly enabled by AUTH_EMAIL_DELIVERY_ENABLED or global EMAIL_DELIVERY_ENABLED.
+   */
+  isPasswordResetEmailDeliveryEnabled(): boolean {
     const resetFlag = this.getConfigValue('PASSWORD_RESET_EMAIL_ENABLED') ?? 'false';
     return resetFlag.toLowerCase() === 'true';
   }
 
+  isFlowDeliveryEnabled(flow: AuthEmailFlow): boolean {
+    if (flow === 'password_reset') {
+      return this.isPasswordResetEmailDeliveryEnabled();
+    }
+    return this.isSignupEmailDeliveryEnabled();
+  }
+
   /**
-   * Resolves and validates the configurable frontend base URL for auth links.
+   * Resolves and validates the sender address per auth flow.
+   * - Verification & invitation use EMAIL_FROM.
+   * - Password reset uses PASSWORD_RESET_EMAIL_FROM with fallback to EMAIL_FROM.
+   * - Production never falls back silently to an unverified default sender.
+   */
+  resolveSenderAddress(flow: AuthEmailFlow): string {
+    const isProd = this.isProduction();
+    const rawSender =
+      flow === 'password_reset'
+        ? (this.getConfigValue('PASSWORD_RESET_EMAIL_FROM') ?? this.getConfigValue('EMAIL_FROM'))
+        : this.getConfigValue('EMAIL_FROM');
+
+    if (!rawSender) {
+      if (isProd) {
+        const varLabel =
+          flow === 'password_reset' ? 'PASSWORD_RESET_EMAIL_FROM or EMAIL_FROM' : 'EMAIL_FROM';
+        throw new Error(`${varLabel} must be configured with a verified domain sender in production`);
+      }
+      return NON_PROD_DEV_SENDER;
+    }
+
+    if (!parseAndValidateEmailSender(rawSender)) {
+      throw new Error('Configured authentication email sender address has invalid syntax');
+    }
+
+    if (isProd && isUnverifiedOrPlaceholderSender(rawSender, true)) {
+      throw new Error('Authentication email sender must use a verified custom domain in production');
+    }
+
+    return rawSender;
+  }
+
+  /**
+   * Resolves and validates the canonical frontend base URL for auth links.
    * Never hardcodes localhost or a production domain; enforces HTTPS in production.
    */
   resolveFrontendBaseUrl(): string {
-    const explicitUrl = this.getConfigValue('FRONTEND_URL') ?? this.getConfigValue('APP_URL');
+    const explicitUrl = this.getConfigValue('FRONTEND_URL');
     let candidate = explicitUrl;
 
     if (!candidate) {
@@ -129,31 +187,11 @@ export class AuthEmailService {
       throw new Error('FRONTEND_URL (or single-origin WEB_ORIGIN) is required to build auth action links');
     }
 
-    let parsed: URL;
-    try {
-      parsed = new URL(candidate);
-    } catch {
-      throw new Error('FRONTEND_URL must be a valid absolute URL');
+    const result = validateFrontendUrl(candidate, this.isProduction());
+    if ('error' in result) {
+      throw new Error(result.error);
     }
-
-    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-      throw new Error('FRONTEND_URL must not contain credentials, query strings, or hash fragments');
-    }
-
-    const protocol = parsed.protocol.toLowerCase();
-    const hostname = parsed.hostname.toLowerCase();
-    const isProd = this.isProduction();
-
-    if (isProd) {
-      if (protocol !== 'https:') {
-        throw new Error('FRONTEND_URL must use https:// in production');
-      }
-    } else if (protocol !== 'https:' && !(protocol === 'http:' && LOCAL_HTTP_HOSTS.has(hostname))) {
-      throw new Error('FRONTEND_URL must use https:// (or http://localhost in non-production)');
-    }
-
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.origin}${cleanPath}`;
+    return result.normalizedBaseUrl;
   }
 
   buildFragmentUrl(routePath: string, token: string): string {
@@ -163,7 +201,7 @@ export class AuthEmailService {
   }
 
   private async dispatchAuthEmail(params: {
-    flow: 'password_reset' | 'email_verification' | 'workspace_invitation';
+    flow: AuthEmailFlow;
     to: string;
     subject: string;
     text: string;
@@ -175,22 +213,54 @@ export class AuthEmailService {
   }): Promise<AuthEmailDeliveryResult> {
     const adapter = this.resendAdapter ?? new ResendEmailAdapter();
 
-    if (!this.isAuthEmailDeliveryEnabled()) {
+    if (!this.isFlowDeliveryEnabled(params.flow)) {
+      const flagName =
+        params.flow === 'password_reset'
+          ? 'PASSWORD_RESET_EMAIL_ENABLED'
+          : 'AUTH_EMAIL_DELIVERY_ENABLED';
       this.logger.warn(
-        `Auth email (${params.flow}) suppressed because auth email delivery is disabled (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix})`,
+        `Auth email (${params.flow}) suppressed because ${flagName} is disabled (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix})`,
       );
       return {
         sent: false,
         simulated: true,
-        reason: 'Auth email delivery is disabled (AUTH_EMAIL_DELIVERY_ENABLED / PASSWORD_RESET_EMAIL_ENABLED is false)',
+        reason: `Auth email (${params.flow}) delivery is disabled (${flagName} is false)`,
       };
     }
 
     const apiKey = this.getConfigValue('RESEND_API_KEY');
-    const from =
-      this.getConfigValue('PASSWORD_RESET_EMAIL_FROM') ??
-      this.getConfigValue('EMAIL_FROM') ??
-      'myCashflo <onboarding@resend.dev>';
+    const isProd = this.isProduction();
+    if (isProd) {
+      if (!isValidLiveResendApiKey(apiKey)) {
+        const reason = 'RESEND_API_KEY is missing or invalid for production auth email delivery';
+        this.logger.error(
+          `Auth email (${params.flow}) aborted due to invalid API key configuration (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix})`,
+        );
+        return { sent: false, simulated: false, reason };
+      }
+    } else if (!apiKey) {
+      const reason = 'RESEND_API_KEY is not configured';
+      this.logger.error(
+        `Auth email (${params.flow}) aborted due to missing RESEND_API_KEY (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix})`,
+      );
+      return { sent: false, simulated: false, reason };
+    }
+
+    let from: string;
+    try {
+      from = this.resolveSenderAddress(params.flow);
+    } catch (senderErr: any) {
+      const safeReason = sanitizeSafeLogMessage(senderErr?.message, params.token, apiKey);
+      this.logger.error(
+        `Auth email (${params.flow}) aborted due to invalid sender configuration (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix}): ${safeReason}`,
+      );
+      return {
+        sent: false,
+        simulated: false,
+        reason: safeReason,
+      };
+    }
+
     const testRecipient = this.getConfigValue('EMAIL_TEST_RECIPIENT');
 
     try {
@@ -218,7 +288,7 @@ export class AuthEmailService {
         return { sent: true, simulated: false };
       }
 
-      const safeReason = sanitizeSafeLogMessage(result.error, params.token);
+      const safeReason = sanitizeSafeLogMessage(result.error, params.token, apiKey);
       this.logger.error(
         `Auth email (${params.flow}) delivery failed (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix}, outcome=${result.outcomeClass ?? 'FAILED'}): ${safeReason}`,
       );
@@ -228,7 +298,7 @@ export class AuthEmailService {
         reason: safeReason,
       };
     } catch (err: any) {
-      const safeReason = sanitizeSafeLogMessage(err?.message, params.token);
+      const safeReason = sanitizeSafeLogMessage(err?.message, params.token, apiKey);
       this.logger.error(
         `Auth email (${params.flow}) transport failed (${params.entityRef}, tenant=${params.tenantId}, tokenHash=${params.tokenHashPrefix}): ${safeReason}`,
       );
