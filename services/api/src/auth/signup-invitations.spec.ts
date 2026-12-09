@@ -563,6 +563,7 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
         sub: 'user_legacy_inactive',
         tenantId: 'tenant_abc',
         role: 'AGENT',
+        type: 'ACCESS',
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
       }),
@@ -621,6 +622,7 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
         sub: newUser.id,
         tenantId: newUser.tenantId,
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
       }),
@@ -633,6 +635,7 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
         sub: newUser.id,
         tenantId: newUser.tenantId,
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
       }),
@@ -1162,6 +1165,70 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
     expect(invitations.find((i) => i.id === fourthInvite.id).revokedAt).toBeNull();
   });
 
+  it('5b. translates acceptInvitation email P2002 collision to ConflictException (409) without hiding unrelated database errors', async () => {
+    const adminCtx = { userId: 'user_abc_admin', tenantId: 'tenant_abc', role: 'ADMIN' as const };
+    const issueTokenFor = async (email: string) => {
+      const beforeCount = mockResendAdapter.send.mock.calls.length;
+      await usersService.createInvitation(adminCtx, { email, name: 'Race Invitee', role: 'AGENT' });
+      return decodeURIComponent(
+        mockResendAdapter.send.mock.calls[beforeCount][0].text.match(/#token=([^\s]+)/)![1],
+      );
+    };
+
+    const tok1 = await issueTokenFor('race.p2002.email@abc.in');
+    mockPrisma.user.create.mockRejectedValueOnce(
+      Object.assign(new Error('Unique constraint failed on the fields: (`lower(btrim(email))`)'), {
+        code: 'P2002',
+        meta: { modelName: 'User', target: ['lower(btrim(email))'] },
+      }),
+    );
+    await expect(
+      authService.acceptInvitation({
+        token: tok1,
+        name: 'Race Invitee',
+        password: 'ValidPassword@2026',
+      }),
+    ).rejects.toThrow(ConflictException);
+
+    // Unrelated P2002 (e.g. id primary key), P2003, and generic DB errors are NOT masked as 409 Conflict
+    const tok2 = await issueTokenFor('race.p2002.id@abc.in');
+    mockPrisma.user.create.mockRejectedValueOnce(
+      Object.assign(new Error('Unique constraint failed on id'), {
+        code: 'P2002',
+        meta: { target: ['id'] },
+      }),
+    );
+    await expect(
+      authService.acceptInvitation({
+        token: tok2,
+        name: 'Race Invitee',
+        password: 'ValidPassword@2026',
+      }),
+    ).rejects.toThrow(/Unique constraint failed on id/);
+
+    const tok3 = await issueTokenFor('race.p2003@abc.in');
+    mockPrisma.user.create.mockRejectedValueOnce(
+      Object.assign(new Error('Foreign key violation on TenantId'), { code: 'P2003' }),
+    );
+    await expect(
+      authService.acceptInvitation({
+        token: tok3,
+        name: 'Race Invitee',
+        password: 'ValidPassword@2026',
+      }),
+    ).rejects.toThrow(/Foreign key violation/);
+
+    const tok4 = await issueTokenFor('race.conn@abc.in');
+    mockPrisma.user.create.mockRejectedValueOnce(new Error('Database connection lost'));
+    await expect(
+      authService.acceptInvitation({
+        token: tok4,
+        name: 'Race Invitee',
+        password: 'ValidPassword@2026',
+      }),
+    ).rejects.toThrow('Database connection lost');
+  });
+
   it('6. delivers auth emails via real ResendEmailAdapter (mocked fetch) with EMAIL_DELIVERY_ENABLED=false and handles suppression/provider failures honestly', async () => {
     process.env.NODE_ENV = 'production';
     process.env.EMAIL_DELIVERY_ENABLED = 'false';
@@ -1433,5 +1500,53 @@ describe('Public Signup, Email Verification & Workspace Invitations', () => {
         })
         .expect(429);
     }, 25000);
+
+    it('rejects query-string ?/api/health rate-limit bypass on /api/auth/register and returns 409 on accept-invitation P2002 email collision over HTTP', async () => {
+      for (let i = 0; i < 10; i++) {
+        await request(app.getHttpServer())
+          .post('/api/auth/register?/api/health')
+          .send({
+            companyName: 'Bypass Test Co',
+            name: 'Tester',
+            email: 'mustakmohammad396@gmail.com',
+            password: 'StrongPassword@2026',
+          })
+          .expect(201);
+      }
+      await request(app.getHttpServer())
+        .post('/api/auth/register?/api/health')
+        .send({
+          companyName: 'Bypass Test Co',
+          name: 'Tester',
+          email: 'mustakmohammad396@gmail.com',
+          password: 'StrongPassword@2026',
+        })
+        .expect(429);
+
+      const adminCtx = { userId: 'user_abc_admin', tenantId: 'tenant_abc', role: 'ADMIN' as const };
+      const callIdx = mockResendAdapter.send.mock.calls.length;
+      await usersService.createInvitation(adminCtx, {
+        email: 'http.p2002@abc.in',
+        name: 'HTTP Race',
+        role: 'AGENT',
+      });
+      const httpTok = decodeURIComponent(
+        mockResendAdapter.send.mock.calls[callIdx][0].text.match(/#token=([^\s]+)/)![1],
+      );
+      mockPrisma.user.create.mockRejectedValueOnce(
+        Object.assign(new Error('Unique constraint failed on User_email_normalized_unique_idx'), {
+          code: 'P2002',
+          meta: { target: ['User_email_normalized_unique_idx'] },
+        }),
+      );
+      await request(app.getHttpServer())
+        .post('/api/auth/accept-invitation')
+        .send({
+          token: httpTok,
+          name: 'HTTP Race',
+          password: 'StrongPassword@2026',
+        })
+        .expect(409);
+    }, 15000);
   });
 });

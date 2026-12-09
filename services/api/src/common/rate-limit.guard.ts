@@ -35,17 +35,18 @@ export class RateLimitGuard implements CanActivate {
     const req = context.switchToHttp().getRequest();
     const res = context.switchToHttp().getResponse();
 
-    // Skip throttling for internal health and metrics checks
-    const url: string = req.originalUrl || req.url || '';
-    if (url.includes('/api/health') || url.includes('/favicon.ico')) {
+    // Normalize pathname strictly without query strings or fragments so ?/api/health cannot bypass throttling
+    const rawUrl: string = req.originalUrl || req.url || req.path || '';
+    const pathname = this.normalizePathname(rawUrl);
+    if (pathname === '/api/health' || pathname === '/favicon.ico') {
       return true;
     }
 
     // Determine client IP without blindly trusting client-supplied forwarding headers.
     const clientIp = this.resolveClientIp(req);
 
-    // Route category and tier limits
-    const routeConfig = this.resolveRouteConfig(url, context);
+    // Route category and tier limits (derived strictly from normalized pathname)
+    const routeConfig = this.resolveRouteConfig(pathname, context);
     const { limit, ttlSeconds } = routeConfig;
     const windowMs = ttlSeconds * 1000;
     const now = Date.now();
@@ -56,7 +57,7 @@ export class RateLimitGuard implements CanActivate {
     }
 
     // Bucket key: IP + category prefix
-    const bucketKey = `${clientIp}:${this.getCategoryKey(url)}`;
+    const bucketKey = `${clientIp}:${this.getCategoryKey(pathname)}`;
     let bucket = this.buckets.get(bucketKey);
     if (!bucket) {
       bucket = { timestamps: [] };
@@ -79,7 +80,7 @@ export class RateLimitGuard implements CanActivate {
     }
 
     if (bucket.timestamps.length >= limit) {
-      this.logger.warn(`Rate limit exceeded for IP ${clientIp} on ${url} (${limit} req / ${ttlSeconds}s)`);
+      this.logger.warn(`Rate limit exceeded for IP ${clientIp} on ${pathname} (${limit} req / ${ttlSeconds}s)`);
       if (res?.setHeader) {
         res.setHeader('Retry-After', resetSeconds.toString());
       }
@@ -99,7 +100,22 @@ export class RateLimitGuard implements CanActivate {
     return true;
   }
 
-  private resolveRouteConfig(url: string, context: ExecutionContext): ThrottleConfig {
+  private normalizePathname(rawUrl: string): string {
+    const rawPath = rawUrl.split('?')[0].split('#')[0];
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      decoded = rawPath;
+    }
+    const collapsed = decoded.replace(/\/{2,}/g, '/').toLowerCase();
+    if (collapsed.length > 1) {
+      return collapsed.replace(/\/+$/, '');
+    }
+    return collapsed || '/';
+  }
+
+  private resolveRouteConfig(pathname: string, context: ExecutionContext): ThrottleConfig {
     // 1. Check method/class decorator override
     const override = this.reflector.getAllAndOverride<ThrottleConfig>(THROTTLE_CONFIG_KEY, [
       context.getHandler(),
@@ -111,31 +127,31 @@ export class RateLimitGuard implements CanActivate {
 
     // 2. Sensitive Auth endpoints: brute-force defense
     if (
-      url.includes('/api/auth/register') ||
-      url.includes('/api/auth/resend-verification')
+      pathname === '/api/auth/register' ||
+      pathname === '/api/auth/resend-verification'
     ) {
       return { limit: 10, ttlSeconds: 60 };
     }
 
     if (
-      url.includes('/api/auth/login') ||
-      url.includes('/api/auth/refresh') ||
-      url.includes('/api/auth/forgot-password') ||
-      url.includes('/api/auth/reset-password') ||
-      url.includes('/api/auth/change-password') ||
-      url.includes('/api/auth/verify-email') ||
-      url.includes('/api/auth/accept-invitation')
+      pathname === '/api/auth/login' ||
+      pathname === '/api/auth/refresh' ||
+      pathname === '/api/auth/forgot-password' ||
+      pathname === '/api/auth/reset-password' ||
+      pathname === '/api/auth/change-password' ||
+      pathname === '/api/auth/verify-email' ||
+      pathname === '/api/auth/accept-invitation'
     ) {
       return { limit: 20, ttlSeconds: 60 };
     }
 
     // 3. Payment order & verification endpoints: 20 requests / 60 seconds
-    if (url.includes('/api/payments/razorpay/order') || url.includes('/api/payments/razorpay/verify')) {
+    if (pathname === '/api/payments/razorpay/order' || pathname === '/api/payments/razorpay/verify') {
       return { limit: 20, ttlSeconds: 60 };
     }
 
     // 4. Outbound notifications & telephony: 30 requests / 60 seconds
-    if (url.includes('/api/notifications/dispatch') || url.includes('/api/calls/initiate')) {
+    if (pathname === '/api/notifications/dispatch' || pathname === '/api/calls/initiate') {
       return { limit: 30, ttlSeconds: 60 };
     }
 
@@ -143,15 +159,15 @@ export class RateLimitGuard implements CanActivate {
     return { limit: 120, ttlSeconds: 60 };
   }
 
-  private getCategoryKey(url: string): string {
-    if (url.includes('/api/auth/register')) return 'auth_register';
-    if (url.includes('/api/auth/verify-email')) return 'auth_verify';
-    if (url.includes('/api/auth/resend-verification')) return 'auth_resend';
-    if (url.includes('/api/auth/accept-invitation')) return 'auth_accept_invite';
-    if (url.includes('/api/auth/')) return 'auth';
-    if (url.includes('/api/payments/')) return 'payment';
-    if (url.includes('/api/notifications/')) return 'notif';
-    if (url.includes('/api/calls/')) return 'calls';
+  private getCategoryKey(pathname: string): string {
+    if (pathname === '/api/auth/register') return 'auth_register';
+    if (pathname === '/api/auth/verify-email') return 'auth_verify';
+    if (pathname === '/api/auth/resend-verification') return 'auth_resend';
+    if (pathname === '/api/auth/accept-invitation') return 'auth_accept_invite';
+    if (pathname.startsWith('/api/auth/')) return 'auth';
+    if (pathname.startsWith('/api/payments/')) return 'payment';
+    if (pathname.startsWith('/api/notifications/')) return 'notif';
+    if (pathname.startsWith('/api/calls/')) return 'calls';
     return 'general';
   }
 

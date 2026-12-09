@@ -649,7 +649,7 @@ describe('C-1 Approved Same-Tenant Voice & Call Authorization Policy', () => {
       await app.init();
       const jwtService = moduleRef.get(JwtService);
 
-      const managerToken = jwtService.sign({ sub: 'manager_1', tenantId: 'tenant_1', role: 'MANAGER' });
+      const managerToken = jwtService.sign({ sub: 'manager_1', tenantId: 'tenant_1', role: 'MANAGER', type: 'ACCESS' });
       const managerRes = await request(app.getHttpServer())
         .post('/voice/token')
         .set('Authorization', `Bearer ${managerToken}`)
@@ -663,7 +663,7 @@ describe('C-1 Approved Same-Tenant Voice & Call Authorization Policy', () => {
         isActive: true,
         tokensValidAfter: null,
       };
-      const adminToken = jwtService.sign({ sub: 'admin_1', tenantId: 'tenant_1', role: 'ADMIN' });
+      const adminToken = jwtService.sign({ sub: 'admin_1', tenantId: 'tenant_1', role: 'ADMIN', type: 'ACCESS' });
       const adminRes = await request(app.getHttpServer())
         .post('/voice/token')
         .set('Authorization', `Bearer ${adminToken}`)

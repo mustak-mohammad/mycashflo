@@ -557,12 +557,14 @@ describe('Call Recording Playback Ticket Security & Streaming Suite', () => {
         sub: adminUserA.userId,
         tenantId: adminUserA.tenantId,
         role: adminUserA.role,
+        type: 'ACCESS',
       });
       const expiredJwt = jwtService.sign(
         {
           sub: adminUserA.userId,
           tenantId: adminUserA.tenantId,
           role: adminUserA.role,
+          type: 'ACCESS',
         },
         { expiresIn: -30 },
       );

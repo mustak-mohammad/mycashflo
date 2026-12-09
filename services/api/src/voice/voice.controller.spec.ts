@@ -104,6 +104,7 @@ describe('VoiceController — GET /voice/synthesize Authentication', () => {
       sub: 'user-agent-1',
       tenantId: 'tenant-1',
       role: 'AGENT',
+      type: 'ACCESS',
     });
 
     const res = await request(app.getHttpServer())

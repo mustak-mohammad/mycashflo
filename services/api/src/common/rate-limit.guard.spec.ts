@@ -139,4 +139,71 @@ describe('RateLimitGuard (SEC-AUTH-002: Rate Limiting)', () => {
       guard.canActivate(createMockContext(url, proxyPeerIp, `1.2.3.4, 198.51.100.100`)),
     ).toBe(true);
   });
+
+  it('keeps actual health and favicon endpoints exempt while ignoring query strings, fragments, and trailing slash on /api/health/', () => {
+    for (let i = 0; i < 200; i++) {
+      expect(guard.canActivate(createMockContext('/api/health', '198.51.100.5'))).toBe(true);
+      expect(guard.canActivate(createMockContext('/api/health/', '198.51.100.51'))).toBe(true);
+      expect(guard.canActivate(createMockContext('/api/health?probe=1', '198.51.100.6'))).toBe(true);
+      expect(guard.canActivate(createMockContext('/api/health#frag', '198.51.100.61'))).toBe(true);
+      expect(guard.canActivate(createMockContext('/favicon.ico', '198.51.100.7'))).toBe(true);
+    }
+
+    // Non-exact lookalike or traversal paths must NOT receive health exemption
+    for (const [idx, nonExemptPath] of [
+      '/api/health/bypass',
+      '/api/health/../auth/register',
+      '/api/v1/api/health',
+      '/api/health;matrix=1',
+    ].entries()) {
+      const spoofIp = `198.51.100.${10 + idx}`;
+      for (let i = 0; i < 120; i++) {
+        expect(guard.canActivate(createMockContext(nonExemptPath, spoofIp))).toBe(true);
+      }
+      expect(() => guard.canActivate(createMockContext(nonExemptPath, spoofIp))).toThrow();
+    }
+  });
+
+  it('handles malformed percent encoding like %ZZ safely without crashing or bypassing throttling', () => {
+    // Query with %ZZ still hits register strict 10 req/min limit cleanly
+    const registerIp = '203.0.113.41';
+    for (let i = 0; i < 10; i++) {
+      expect(guard.canActivate(createMockContext('/api/auth/register?bad=%ZZ', registerIp))).toBe(true);
+    }
+    expect(() =>
+      guard.canActivate(createMockContext('/api/auth/register?bad=%ZZ', registerIp)),
+    ).toThrow();
+
+    // Path with %ZZ does not throw URIError and enforces default limit cleanly
+    const malformedIp = '203.0.113.42';
+    for (let i = 0; i < 120; i++) {
+      expect(guard.canActivate(createMockContext('/api/auth/%ZZ', malformedIp))).toBe(true);
+    }
+    expect(() =>
+      guard.canActivate(createMockContext('/api/auth/%ZZ', malformedIp)),
+    ).toThrow();
+  });
+
+  it.each([
+    ['/api/auth/register?/api/health', 10],
+    ['/api/auth/register/', 10],
+    ['/api/auth/REGISTER', 10],
+    ['/api/auth/resend-verification?/api/health', 10],
+    ['/api/auth/login?/api/health', 20],
+    ['/api/auth/verify-email?/api/health', 20],
+    ['/api/auth/accept-invitation?/api/health', 20],
+    ['/api/auth/register#/api/health', 10],
+    ['/api/auth/register?/favicon.ico', 10],
+  ])('enforces strict auth rate limit on %s (%i req/min) without health-check bypass', (url, limit) => {
+    const ip = `203.0.113.${limit}`;
+    for (let i = 0; i < limit; i++) {
+      expect(guard.canActivate(createMockContext(url, ip))).toBe(true);
+    }
+    try {
+      guard.canActivate(createMockContext(url, ip));
+      expect.unreachable('Expected HttpException 429');
+    } catch (err: any) {
+      expect(err.getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
+    }
+  });
 });

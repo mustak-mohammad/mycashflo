@@ -361,7 +361,7 @@ describe('C-2 Security Remediation: AI Tool Execution, Role Authorization & Prop
       isActive: true,
       tokensValidAfter: null,
     };
-    return jwtService.sign({ sub: user.userId, tenantId: user.tenantId, role: user.role });
+    return jwtService.sign({ sub: user.userId, tenantId: user.tenantId, role: user.role, type: 'ACCESS' });
   };
 
   describe('1. C2-1: Consequential Execution Bypass Prevention', () => {

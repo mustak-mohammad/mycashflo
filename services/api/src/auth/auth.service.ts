@@ -183,19 +183,28 @@ export class AuthService {
   private isEmailUniqueConstraintError(err: unknown): boolean {
     if (!this.isPrismaErrorCode(err, 'P2002')) return false;
     const targets = this.extractUniqueConstraintTargets(err);
+    const metaModel = String(
+      (err as { meta?: { modelName?: unknown } })?.meta?.modelName ?? '',
+    ).toLowerCase();
+    const isUserOrUnspecifiedModel = metaModel === '' || metaModel === 'user';
     if (
       targets.some(
         (t) =>
           t === 'email' ||
           t === 'user_email_key' ||
-          t === 'user_email_normalized_unique_idx',
+          t === 'user_email_normalized_unique_idx' ||
+          (isUserOrUnspecifiedModel && t === 'lower(btrim(email))'),
       )
     ) {
       return true;
     }
     const rawMsg = (err as { message?: unknown })?.message;
     const msg = typeof rawMsg === 'string' ? rawMsg.toLowerCase() : '';
-    return msg.includes('user_email_key') || msg.includes('user_email_normalized_unique_idx');
+    return (
+      msg.includes('user_email_key') ||
+      msg.includes('user_email_normalized_unique_idx') ||
+      (isUserOrUnspecifiedModel && msg.includes('lower(btrim(email))'))
+    );
   }
 
   private isSlugUniqueConstraintError(err: unknown): boolean {
@@ -933,76 +942,84 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
     const now = new Date();
 
-    const accepted = await this.prisma.$transaction(async (tx) => {
-      const invitation = await tx.workspaceInvitation.findUnique({
-        where: { tokenHash },
+    let accepted: any;
+    try {
+      accepted = await this.prisma.$transaction(async (tx) => {
+        const invitation = await tx.workspaceInvitation.findUnique({
+          where: { tokenHash },
+        });
+
+        if (
+          !invitation ||
+          invitation.revokedAt !== null ||
+          invitation.acceptedAt !== null ||
+          invitation.expiresAt <= now
+        ) {
+          throw new BadRequestException('Invalid, expired, or revoked workspace invitation');
+        }
+
+        // Enforce invite role allowlist strictly from server-stored record (never from client)
+        if (invitation.role !== UserRole.AGENT && invitation.role !== UserRole.MANAGER) {
+          throw new ForbiddenException('Invitation role is not permitted');
+        }
+
+        // Atomic single-use claim to prevent concurrent acceptance races
+        const claim = await tx.workspaceInvitation.updateMany({
+          where: {
+            id: invitation.id,
+            acceptedAt: null,
+            revokedAt: null,
+            expiresAt: { gt: now },
+          },
+          data: { acceptedAt: now },
+        });
+
+        if (claim.count !== 1) {
+          throw new BadRequestException('Invitation has already been accepted or invalidated');
+        }
+
+        const normalizedEmail = this.normalizeEmail(invitation.email);
+        const existingUser = await tx.user.findFirst({
+          where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+        });
+        if (existingUser) {
+          throw new ConflictException('An account with this email address already exists');
+        }
+
+        const createdUser = await tx.user.create({
+          data: {
+            email: normalizedEmail,
+            name,
+            passwordHash,
+            role: invitation.role,
+            tenantId: invitation.tenantId,
+            isActive: true,
+            emailVerifiedAt: now,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            tenantId: invitation.tenantId,
+            userId: createdUser.id,
+            action: 'user.invitation_accepted',
+            entityType: 'WorkspaceInvitation',
+            entityId: invitation.id,
+            metadata: {
+              role: createdUser.role,
+              invitedByUserId: invitation.invitedByUserId,
+            },
+          },
+        });
+
+        return createdUser;
       });
-
-      if (
-        !invitation ||
-        invitation.revokedAt !== null ||
-        invitation.acceptedAt !== null ||
-        invitation.expiresAt <= now
-      ) {
-        throw new BadRequestException('Invalid, expired, or revoked workspace invitation');
-      }
-
-      // Enforce invite role allowlist strictly from server-stored record (never from client)
-      if (invitation.role !== UserRole.AGENT && invitation.role !== UserRole.MANAGER) {
-        throw new ForbiddenException('Invitation role is not permitted');
-      }
-
-      // Atomic single-use claim to prevent concurrent acceptance races
-      const claim = await tx.workspaceInvitation.updateMany({
-        where: {
-          id: invitation.id,
-          acceptedAt: null,
-          revokedAt: null,
-          expiresAt: { gt: now },
-        },
-        data: { acceptedAt: now },
-      });
-
-      if (claim.count !== 1) {
-        throw new BadRequestException('Invitation has already been accepted or invalidated');
-      }
-
-      const normalizedEmail = this.normalizeEmail(invitation.email);
-      const existingUser = await tx.user.findFirst({
-        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
-      });
-      if (existingUser) {
+    } catch (err) {
+      if (this.isEmailUniqueConstraintError(err)) {
         throw new ConflictException('An account with this email address already exists');
       }
-
-      const createdUser = await tx.user.create({
-        data: {
-          email: normalizedEmail,
-          name,
-          passwordHash,
-          role: invitation.role,
-          tenantId: invitation.tenantId,
-          isActive: true,
-          emailVerifiedAt: now,
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          tenantId: invitation.tenantId,
-          userId: createdUser.id,
-          action: 'user.invitation_accepted',
-          entityType: 'WorkspaceInvitation',
-          entityId: invitation.id,
-          metadata: {
-            role: createdUser.role,
-            invitedByUserId: invitation.invitedByUserId,
-          },
-        },
-      });
-
-      return createdUser;
-    });
+      throw err;
+    }
 
     this.logger.log(
       `Workspace invitation accepted for user ${accepted.id} in tenant ${accepted.tenantId} (role=${accepted.role})`,
@@ -1026,7 +1043,7 @@ export class AuthService {
       throw new UnauthorizedException('JWT secrets are not configured');
     }
 
-    const payload = {
+    const basePayload = {
       sub: userId,
       tenantId,
       role,
@@ -1034,15 +1051,21 @@ export class AuthService {
       iatMs: this.nextTokenIatMs(tokensValidAfter),
     };
 
-    const accessToken = this.jwt.sign(payload, {
-      secret: accessSecret,
-      expiresIn: 3600, // 1 hour
-    });
+    const accessToken = this.jwt.sign(
+      { ...basePayload, type: 'ACCESS' },
+      {
+        secret: accessSecret,
+        expiresIn: 3600, // 1 hour
+      },
+    );
 
-    const refreshToken = this.jwt.sign(payload, {
-      secret: refreshSecret,
-      expiresIn: 604800, // 7 days
-    });
+    const refreshToken = this.jwt.sign(
+      { ...basePayload, type: 'REFRESH' },
+      {
+        secret: refreshSecret,
+        expiresIn: 604800, // 7 days
+      },
+    );
 
     // Store deterministic SHA-256 token hash in DB so it can be indexed and safely queried
     const tokenHash = this.hashToken(refreshToken);
@@ -1097,7 +1120,7 @@ export class AuthService {
     }
 
     const userId = payload?.sub;
-    if (!userId) {
+    if (!userId || (payload?.type !== undefined && payload.type !== 'REFRESH')) {
       throw new UnauthorizedException('Malformed token payload');
     }
 
@@ -1177,22 +1200,28 @@ export class AuthService {
       }
 
       // Generate rotated token pair
-      const newPayload = {
+      const newBasePayload = {
         sub: user.id,
         tenantId: user.tenantId,
         role: user.role,
         jti: crypto.randomUUID(),
         iatMs: this.nextTokenIatMs(user.tokensValidAfter),
       };
-      const newAccessToken = this.jwt.sign(newPayload, {
-        secret: this.config.get<string>('JWT_ACCESS_SECRET') as string,
-        expiresIn: 3600,
-      });
+      const newAccessToken = this.jwt.sign(
+        { ...newBasePayload, type: 'ACCESS' },
+        {
+          secret: this.config.get<string>('JWT_ACCESS_SECRET') as string,
+          expiresIn: 3600,
+        },
+      );
 
-      const newRefreshToken = this.jwt.sign(newPayload, {
-        secret: this.config.get<string>('JWT_REFRESH_SECRET') as string,
-        expiresIn: 604800,
-      });
+      const newRefreshToken = this.jwt.sign(
+        { ...newBasePayload, type: 'REFRESH' },
+        {
+          secret: this.config.get<string>('JWT_REFRESH_SECRET') as string,
+          expiresIn: 604800,
+        },
+      );
 
       const newTokenHash = this.hashToken(newRefreshToken);
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);

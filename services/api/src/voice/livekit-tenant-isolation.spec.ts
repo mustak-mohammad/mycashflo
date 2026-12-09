@@ -598,7 +598,7 @@ describe('C-1: Cross-Tenant Voice and LiveKit Isolation', () => {
     });
 
     it('rejects POST /voice/recording/start without callSessionId at ValidationPipe and never calls RecorderService', async () => {
-      const token = jwtService.sign({ sub: 'user_a_01', tenantId: 'tenant_a', role: 'AGENT' });
+      const token = jwtService.sign({ sub: 'user_a_01', tenantId: 'tenant_a', role: 'AGENT', type: 'ACCESS' });
 
       const res = await request(app.getHttpServer())
         .post('/voice/recording/start')
@@ -610,7 +610,7 @@ describe('C-1: Cross-Tenant Voice and LiveKit Isolation', () => {
     });
 
     it('returns 403 Forbidden on cross-tenant LiveKit HTTP endpoints', async () => {
-      const token = jwtService.sign({ sub: 'user_a_01', tenantId: 'tenant_a', role: 'AGENT' });
+      const token = jwtService.sign({ sub: 'user_a_01', tenantId: 'tenant_a', role: 'AGENT', type: 'ACCESS' });
 
       const tokenRes = await request(app.getHttpServer())
         .post('/voice/token')

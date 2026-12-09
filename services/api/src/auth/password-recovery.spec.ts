@@ -3,6 +3,7 @@ import {
   BadRequestException,
   INestApplication,
   Logger,
+  UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
@@ -487,6 +488,7 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
         sub: oldPayload.sub,
         tenantId: oldPayload.tenantId,
         role: oldPayload.role,
+        type: 'ACCESS',
         iat: Math.floor(users[0].tokensValidAfter.getTime() / 1000),
         exp: Math.floor(users[0].tokensValidAfter.getTime() / 1000) + 3600,
       };
@@ -795,6 +797,114 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
       expect((authService as any).recentlyRotatedTokens.has(rtBHash)).toBe(true);
       const graceReplayB2 = await authService.refresh(rtB);
       expect(graceReplayB2.tokens.refreshToken).toBe(rotatedB.tokens.refreshToken);
+    });
+  });
+
+  describe('16. JWT Token-Type Isolation (PASSWORD_RESET vs ACCESS)', () => {
+    it('rejects PASSWORD_RESET tokens in JwtStrategy.validate and over HTTP Bearer/query auth while keeping password reset and legitimate access tokens working', async () => {
+      const { JwtModule, JwtService } = await import('@nestjs/jwt');
+      const { ConfigService } = await import('@nestjs/config');
+      const { PrismaService } = await import('../prisma/prisma.service.js');
+
+      const realModule = await Test.createTestingModule({
+        imports: [JwtModule.register({})],
+        controllers: [AuthController],
+        providers: [
+          AuthService,
+          JwtStrategy,
+          { provide: PrismaService, useValue: mockPrisma },
+          { provide: ConfigService, useValue: mockConfig },
+        ],
+      }).compile();
+
+      const httpApp = realModule.createNestApplication();
+      httpApp.setGlobalPrefix('api');
+      await httpApp.init();
+
+      try {
+        const realJwt = realModule.get(JwtService);
+        const realStrategy = realModule.get(JwtStrategy);
+        const realAuthService = realModule.get(AuthService);
+
+        const forgot = await realAuthService.forgotPassword({ email: 'mustak@abc.in' });
+        const resetToken = forgot.token!;
+        expect(resetToken).toBeDefined();
+
+        // Direct JwtStrategy check rejects PASSWORD_RESET, untyped, pwdSig-bearing, and REFRESH payloads
+        const decodedReset = realJwt.verify(resetToken, { secret: ACCESS_SECRET });
+        await expect(realStrategy.validate(decodedReset)).rejects.toThrow(UnauthorizedException);
+        await expect(
+          realStrategy.validate({
+            sub: 'user_abc',
+            tenantId: 'tenant_abc',
+            role: 'ADMIN',
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 900,
+          }),
+        ).rejects.toThrow(UnauthorizedException);
+        await expect(
+          realStrategy.validate({
+            sub: 'user_abc',
+            tenantId: 'tenant_abc',
+            role: 'ADMIN',
+            type: 'ACCESS',
+            pwdSig: 'forged',
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 900,
+          }),
+        ).rejects.toThrow(UnauthorizedException);
+        await expect(
+          realStrategy.validate({
+            sub: 'user_abc',
+            tenantId: 'tenant_abc',
+            role: 'ADMIN',
+            type: 'REFRESH',
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 900,
+          }),
+        ).rejects.toThrow(UnauthorizedException);
+
+        // HTTP protected route rejects untyped and PASSWORD_RESET tokens in both Bearer header and ?token= query param
+        const untypedJwt = realJwt.sign(
+          { sub: 'user_abc', tenantId: 'tenant_abc', role: 'ADMIN' },
+          { secret: ACCESS_SECRET },
+        );
+        await request(httpApp.getHttpServer())
+          .get('/api/auth/me')
+          .set('Authorization', `Bearer ${untypedJwt}`)
+          .expect(401);
+
+        await request(httpApp.getHttpServer())
+          .get('/api/auth/me')
+          .set('Authorization', `Bearer ${resetToken}`)
+          .expect(401);
+
+        await request(httpApp.getHttpServer())
+          .get(`/api/auth/me?token=${encodeURIComponent(resetToken)}`)
+          .expect(401);
+
+        // Legitimate login access token (explicit type: ACCESS) succeeds on /api/auth/me
+        const loginRes = await realAuthService.login({
+          email: 'mustak@abc.in',
+          password: 'OldPassword@123',
+        });
+        const decodedAccess = realJwt.verify(loginRes.tokens.accessToken, { secret: ACCESS_SECRET });
+        expect(decodedAccess.type).toBe('ACCESS');
+
+        const meRes = await request(httpApp.getHttpServer())
+          .get('/api/auth/me')
+          .set('Authorization', `Bearer ${loginRes.tokens.accessToken}`)
+          .expect(200);
+        expect(meRes.body.id).toBe('user_abc');
+
+        // Password reset itself still succeeds using the same PASSWORD_RESET token
+        await request(httpApp.getHttpServer())
+          .post('/api/auth/reset-password')
+          .send({ token: resetToken, newPassword: 'AfterTypeFix@2026' })
+          .expect(200);
+      } finally {
+        await httpApp.close();
+      }
     });
   });
 });

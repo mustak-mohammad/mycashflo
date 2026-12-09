@@ -254,6 +254,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
           sub: 'user_001',
           tenantId: 'tenant_001',
           role: 'ADMIN',
+          type: 'ACCESS',
           iat: tokenIat,
           exp: tokenIat + 3600,
         }),
@@ -276,6 +277,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
         sub: 'user_001',
         tenantId: 'tenant_001',
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: tokenIat,
         exp: tokenIat + 3600,
       });
@@ -317,6 +319,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
           sub: 'user_001',
           tenantId: 'tenant_001',
           role: 'ADMIN',
+          type: 'ACCESS',
           iat: tokenIat,
           exp: tokenIat + 3600,
         }),
@@ -327,6 +330,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
         sub: 'unrelated_user_002',
         tenantId: 'tenant_001',
         role: 'AGENT',
+        type: 'ACCESS',
         iat: tokenIat,
         exp: tokenIat + 3600,
       });
@@ -348,6 +352,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
           sub: 'user_deactivated',
           tenantId: 'tenant_001',
           role: 'AGENT',
+          type: 'ACCESS',
           iat: Math.floor(Date.now() / 1000),
           exp: Math.floor(Date.now() / 1000) + 3600,
         }),
@@ -373,6 +378,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
         sub: 'user_001',
         tenantId: 'tenant_001',
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: Math.floor(revokedDate.getTime() / 1000) - 20,
         exp: Math.floor(Date.now() / 1000) + 3600,
       };
@@ -395,6 +401,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
         sub: 'user_001',
         tenantId: 'tenant_001',
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: Math.floor(now.getTime() / 1000) - 5,
         exp: Math.floor(now.getTime() / 1000) + 3600,
       };
@@ -403,6 +410,7 @@ describe('AuthService — Secure Self-Service Password Change', () => {
         sub: 'user_001',
         tenantId: 'tenant_001',
         role: 'ADMIN',
+        type: 'ACCESS',
         iat: Math.floor(now.getTime() / 1000) + 5,
         exp: Math.floor(now.getTime() / 1000) + 3600,
       };

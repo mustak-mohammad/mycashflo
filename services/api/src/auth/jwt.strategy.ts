@@ -9,6 +9,8 @@ export interface JwtPayload {
   sub: string;
   tenantId: string;
   role: string;
+  type?: string;
+  pwdSig?: unknown;
   iat: number;
   iatMs?: number;
   exp: number;
@@ -51,6 +53,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
+    // Strictly require explicit ACCESS token type and forbid password-reset bindings on access routes.
+    if (payload?.type !== 'ACCESS' || payload?.pwdSig !== undefined) {
+      throw new UnauthorizedException('Invalid access token type');
+    }
+
     // 1. Persistent, cross-instance user status, verification, and revocation check
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
