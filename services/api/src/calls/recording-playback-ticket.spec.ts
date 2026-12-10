@@ -519,9 +519,16 @@ describe('Call Recording Playback Ticket Security & Streaming Suite', () => {
         query: { ticket: issued.ticket },
       }),
     ).toBeNull();
+    expect(
+      jwtFromReq({
+        url: `/api/calls/${callIdA}/recording/stream?token=some-jwt`,
+        headers: {},
+        query: { token: 'some-jwt' },
+      }),
+    ).toBeNull();
   });
 
-  it('enforces strict HTTP authentication precedence across Authorization header, ?ticket=, and legacy ?token=', async () => {
+  it('enforces strict HTTP authentication precedence across Authorization header, ?ticket=, and rejects query-string ?token= JWTs', async () => {
     const jwtSecret = 'test_recording_precedence_jwt_secret_12345';
     const moduleRef = await Test.createTestingModule({
       imports: [
@@ -633,11 +640,15 @@ describe('Call Recording Playback Ticket Security & Streaming Suite', () => {
         .get(`${streamPath}?ticket=${encodeURIComponent(validTicket)}`)
         .expect(200);
 
-      // 8. No Authorization and no ?ticket= => Phase 1 legacy ?token= works on stream,
-      //    missing credentials returns 401, and ?token= is rejected on playback-ticket issuance.
+      // 8. Query-string ?token= JWT is rejected (401) everywhere: stream, download, and playback-ticket issuance;
+      //    missing credentials also returns 401.
       await request(app.getHttpServer())
         .get(`${streamPath}?token=${encodeURIComponent(validJwt)}`)
-        .expect(200);
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .get(`/api/calls/${callIdA}/recording/download?token=${encodeURIComponent(validJwt)}`)
+        .expect(401);
 
       await request(app.getHttpServer()).get(streamPath).expect(401);
 

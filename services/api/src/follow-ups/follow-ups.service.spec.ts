@@ -278,5 +278,383 @@ describe('FollowUpsService', () => {
 
       expect(prisma.followUpTask.update).not.toHaveBeenCalled();
     });
+
+    it('Scenario 13 (H-1): prevents AGENT self-assignment via FollowUps while preserving legitimate assigned AGENT, ADMIN, and MANAGER workflows', async () => {
+      const cases = [
+        {
+          id: 'case_assigned',
+          tenantId: 'tenant_123',
+          customerId: 'cust_assigned',
+          assignedTo: 'agent_user_01',
+          status: 'OPEN',
+        },
+        {
+          id: 'case_unassigned_null',
+          tenantId: 'tenant_123',
+          customerId: 'cust_unassigned',
+          assignedTo: null,
+          status: 'OPEN',
+        },
+        {
+          id: 'case_closed_mine',
+          tenantId: 'tenant_123',
+          customerId: 'cust_closed_case',
+          assignedTo: 'agent_user_01',
+          status: 'RESOLVED',
+        },
+      ];
+      const tasks: any[] = [];
+      const customers = [
+        { id: 'cust_assigned', tenantId: 'tenant_123', name: 'Assigned Co', phone: '+911111111111', company: 'Assigned' },
+        { id: 'cust_unassigned', tenantId: 'tenant_123', name: 'Unassigned Co', phone: '+912222222222', company: 'Unassigned' },
+        { id: 'cust_closed_case', tenantId: 'tenant_123', name: 'Closed Co', phone: '+913333333333', company: 'Closed' },
+        { id: 'cust_foreign', tenantId: 'tenant_other', name: 'Foreign Co', phone: '+914444444444', company: 'Foreign' },
+      ];
+
+      const statefulPrisma: any = {
+        collectionCase: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            return cases.find((c) => c.id === where.id && c.tenantId === where.tenantId) ?? null;
+          }),
+          findMany: vi.fn(async ({ where }: any) => {
+            return cases
+              .filter(
+                (c) =>
+                  c.tenantId === where.tenantId &&
+                  c.assignedTo === where.assignedTo &&
+                  where.status.in.includes(c.status),
+              )
+              .map((c) => ({ customerId: c.customerId }));
+          }),
+        },
+        followUpTask: {
+          findMany: vi.fn(async ({ where }: any) => {
+            return tasks
+              .filter(
+                (t) =>
+                  t.tenantId === where.tenantId &&
+                  t.assignedTo === where.assignedTo &&
+                  t.done === where.done &&
+                  t.customerId !== null,
+              )
+              .map((t) => ({ customerId: t.customerId }));
+          }),
+          findFirst: vi.fn(async ({ where, include }: any) => {
+            const found = tasks.find((t) => t.id === where.id && t.tenantId === where.tenantId);
+            if (!found) return null;
+            const collectionCase =
+              include?.collectionCase && found.collectionCaseId
+                ? cases.find((c) => c.id === found.collectionCaseId && c.tenantId === where.tenantId) ?? null
+                : undefined;
+            return {
+              ...found,
+              ...(collectionCase !== undefined ? { collectionCase } : {}),
+            };
+          }),
+          create: vi.fn(async ({ data }: any) => {
+            const rec = { id: `task_${tasks.length + 1}`, done: false, ...data };
+            tasks.push(rec);
+            return rec;
+          }),
+          update: vi.fn(async ({ where, data }: any) => {
+            const idx = tasks.findIndex((t) => t.id === where.id);
+            if (idx === -1) throw new Error('Task not found');
+            const next = { ...tasks[idx], ...data };
+            tasks[idx] = next;
+            return { ...next };
+          }),
+        },
+        customer: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            return customers.find((c) => c.id === where.id && c.tenantId === where.tenantId) ?? null;
+          }),
+        },
+        user: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            if (where.id === 'agent_user_01' && where.tenantId === 'tenant_123' && where.isActive) {
+              return { id: 'agent_user_01', tenantId: 'tenant_123', isActive: true };
+            }
+            return null;
+          }),
+        },
+      };
+
+      const statefulService = new FollowUpsService(statefulPrisma as PrismaService);
+      const managerUser: AuthUser = { userId: 'mgr_01', tenantId: 'tenant_123', role: 'MANAGER' };
+      const { getAgentAssignedCustomerIds } = await import('../common/agent-assignment.util.js');
+
+      // 1. AGENT cannot create follow-up for unassigned customer (collectionCaseId omitted)
+      await expect(
+        statefulService.create(mockAgentUser, {
+          title: 'Self-assign attempt',
+          dueDate: '2026-12-20T10:00:00Z',
+          customerId: 'cust_unassigned',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(tasks).toHaveLength(0);
+
+      // 2. AGENT cannot create follow-up for an unassigned CollectionCase (assignedTo: null) or RESOLVED case
+      await expect(
+        statefulService.create(mockAgentUser, {
+          title: 'Unassigned case attempt',
+          dueDate: '2026-12-20T10:00:00Z',
+          collectionCaseId: 'case_unassigned_null',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        statefulService.create(mockAgentUser, {
+          title: 'Closed case attempt',
+          dueDate: '2026-12-20T10:00:00Z',
+          collectionCaseId: 'case_closed_mine',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(tasks).toHaveLength(0);
+
+      // 3. Subsequent assignment lookup still strictly excludes cust_unassigned & cust_closed_case
+      expect(await getAgentAssignedCustomerIds(statefulPrisma, 'tenant_123', 'agent_user_01')).toEqual([
+        'cust_assigned',
+      ]);
+
+      // 4. Cross-tenant customerId is rejected with NotFoundException
+      await expect(
+        statefulService.create(mockAgentUser, {
+          title: 'Foreign customer attempt',
+          dueDate: '2026-12-20T10:00:00Z',
+          customerId: 'cust_foreign',
+        }),
+      ).rejects.toThrow(NotFoundException);
+
+      // 5. AGENT CAN create follow-up for legitimately assigned customer (without or with collectionCaseId)
+      const legitTask = await statefulService.create(mockAgentUser, {
+        title: 'Call assigned client',
+        dueDate: '2026-12-20T10:00:00Z',
+        customerId: 'cust_assigned',
+      });
+      expect(legitTask.customerId).toBe('cust_assigned');
+
+      // 6. ADMIN and MANAGER retain full tenant workflow to create & assign tasks for any tenant customer
+      const adminTask = await statefulService.create(mockUser, {
+        title: 'Admin assigned follow-up',
+        dueDate: '2026-12-21T10:00:00Z',
+        customerId: 'cust_unassigned',
+      });
+      expect(adminTask.customerId).toBe('cust_unassigned');
+
+      const managerTask = await statefulService.create(managerUser, {
+        title: 'Manager assigned follow-up',
+        dueDate: '2026-12-22T10:00:00Z',
+        customerId: 'cust_closed_case',
+        assignedTo: 'agent_user_01',
+      });
+      expect(managerTask.assignedTo).toBe('agent_user_01');
+    });
+
+    it('Scenario 14 (H-1 Hardening): enforces reopen authorization, validates identifiers & mismatched links, and blocks AGENT overrides', async () => {
+      const cases = [
+        {
+          id: 'case_active_mine',
+          tenantId: 'tenant_123',
+          customerId: 'cust_active',
+          assignedTo: 'agent_user_01',
+          status: 'OPEN',
+        },
+        {
+          id: 'case_unassigned_other',
+          tenantId: 'tenant_123',
+          customerId: 'cust_other',
+          assignedTo: 'agent_user_02',
+          status: 'OPEN',
+        },
+        {
+          id: 'case_resolved',
+          tenantId: 'tenant_123',
+          customerId: 'cust_resolved',
+          assignedTo: 'agent_user_01',
+          status: 'RESOLVED',
+        },
+      ];
+      const customers = [
+        { id: 'cust_active', tenantId: 'tenant_123', name: 'Active Co', phone: '+9111', company: 'Active' },
+        { id: 'cust_other', tenantId: 'tenant_123', name: 'Other Co', phone: '+9122', company: 'Other' },
+        { id: 'cust_revoked', tenantId: 'tenant_123', name: 'Revoked Co', phone: '+9133', company: 'Revoked' },
+        { id: 'cust_resolved', tenantId: 'tenant_123', name: 'Resolved Co', phone: '+9144', company: 'Resolved' },
+      ];
+      const tasks: any[] = [
+        {
+          id: 'task_done_revoked',
+          tenantId: 'tenant_123',
+          customerId: 'cust_revoked',
+          collectionCaseId: null,
+          assignedTo: 'agent_user_01',
+          done: true,
+          title: 'Completed standalone task',
+        },
+        {
+          id: 'task_done_valid_case',
+          tenantId: 'tenant_123',
+          customerId: 'cust_active',
+          collectionCaseId: 'case_active_mine',
+          assignedTo: 'agent_user_01',
+          done: true,
+          title: 'Completed active-case task',
+        },
+        {
+          id: 'task_done_resolved_case',
+          tenantId: 'tenant_123',
+          customerId: 'cust_resolved',
+          collectionCaseId: 'case_resolved',
+          assignedTo: 'agent_user_01',
+          done: true,
+          title: 'Completed resolved-case task',
+        },
+      ];
+
+      const statefulPrisma: any = {
+        collectionCase: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            return cases.find((c) => c.id === where.id && c.tenantId === where.tenantId) ?? null;
+          }),
+          findMany: vi.fn(async ({ where }: any) => {
+            return cases
+              .filter(
+                (c) =>
+                  c.tenantId === where.tenantId &&
+                  c.assignedTo === where.assignedTo &&
+                  where.status.in.includes(c.status),
+              )
+              .map((c) => ({ customerId: c.customerId }));
+          }),
+        },
+        followUpTask: {
+          findMany: vi.fn(async ({ where }: any) => {
+            return tasks
+              .filter(
+                (t) =>
+                  t.tenantId === where.tenantId &&
+                  t.assignedTo === where.assignedTo &&
+                  t.done === where.done &&
+                  t.customerId !== null,
+              )
+              .map((t) => ({ customerId: t.customerId }));
+          }),
+          findFirst: vi.fn(async ({ where, include }: any) => {
+            const found = tasks.find((t) => t.id === where.id && t.tenantId === where.tenantId);
+            if (!found) return null;
+            const colCase =
+              include?.collectionCase && found.collectionCaseId
+                ? cases.find((c) => c.id === found.collectionCaseId && c.tenantId === where.tenantId) ?? null
+                : undefined;
+            return { ...found, ...(colCase !== undefined ? { collectionCase: colCase } : {}) };
+          }),
+          create: vi.fn(async ({ data }: any) => {
+            const rec = { id: `task_${tasks.length + 1}`, done: false, ...data };
+            tasks.push(rec);
+            return rec;
+          }),
+          update: vi.fn(async ({ where, data }: any) => {
+            const idx = tasks.findIndex((t) => t.id === where.id);
+            if (idx === -1) throw new Error('Task not found');
+            const next = { ...tasks[idx], ...data };
+            tasks[idx] = next;
+            return { ...next };
+          }),
+        },
+        customer: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            return customers.find((c) => c.id === where.id && c.tenantId === where.tenantId) ?? null;
+          }),
+        },
+        user: {
+          findFirst: vi.fn(async ({ where }: any) => {
+            if (where.id === 'agent_user_02' && where.tenantId === 'tenant_123' && where.isActive) {
+              return { id: 'agent_user_02', tenantId: 'tenant_123', isActive: true };
+            }
+            return null;
+          }),
+        },
+      };
+
+      const svc = new FollowUpsService(statefulPrisma as PrismaService);
+      const managerUser: AuthUser = { userId: 'mgr_01', tenantId: 'tenant_123', role: 'MANAGER' };
+
+      // 1. AGENT cannot reopen a completed task when underlying customer assignment is no longer valid
+      await expect(svc.update('task_done_revoked', mockAgentUser, { done: false })).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(tasks.find((t) => t.id === 'task_done_revoked')!.done).toBe(true);
+
+      // 2. AGENT cannot reopen a completed task whose CollectionCase is RESOLVED or reassigned
+      await expect(svc.update('task_done_resolved_case', mockAgentUser, { done: false })).rejects.toThrow(
+        ForbiddenException,
+      );
+      cases[0].assignedTo = 'agent_user_02'; // revoke case assignment dynamically
+      await expect(svc.update('task_done_valid_case', mockAgentUser, { done: false })).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      // Restore valid active assignment -> AGENT CAN reopen completed task when assignment is valid
+      cases[0].assignedTo = 'agent_user_01';
+      const reopenedByAgent = await svc.update('task_done_valid_case', mockAgentUser, { done: false });
+      expect(reopenedByAgent.done).toBe(false);
+
+      // 3. AGENT cannot modify assigned user or customer/collectionCase links on update
+      await expect(
+        svc.update('task_done_valid_case', mockAgentUser, { assignedTo: 'agent_user_02' }),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        svc.update('task_done_valid_case', mockAgentUser, { assignedTo: '   ' }),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        svc.update('task_done_valid_case', mockAgentUser, { customerId: 'cust_other' } as any),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        svc.update('task_done_valid_case', mockAgentUser, { collectionCaseId: 'case_unassigned_other' } as any),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 4. AGENT submitting mismatched customerId & collectionCaseId, whitespace IDs, or assignedTo override on create
+      await expect(
+        svc.create(mockAgentUser, {
+          title: 'Mismatched customer and case',
+          dueDate: '2026-12-20T10:00:00Z',
+          customerId: 'cust_active',
+          collectionCaseId: 'case_unassigned_other',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        svc.create(mockAgentUser, {
+          title: 'Whitespace customer',
+          dueDate: '2026-12-20T10:00:00Z',
+          customerId: '   ',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        svc.create(mockAgentUser, {
+          title: 'Whitespace case',
+          dueDate: '2026-12-20T10:00:00Z',
+          collectionCaseId: '   ',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      const overrideAttempt = await svc.create(mockAgentUser, {
+        title: 'Override assignedTo attempt',
+        dueDate: '2026-12-20T10:00:00Z',
+        customerId: 'cust_active',
+        assignedTo: 'agent_user_02',
+      });
+      expect(overrideAttempt.assignedTo).toBe('agent_user_01');
+
+      // 5. ADMIN and MANAGER retain full ability to reopen & reassign any tenant task
+      const reopenedByAdmin = await svc.update('task_done_revoked', mockUser, { done: false });
+      expect(reopenedByAdmin.done).toBe(false);
+
+      const reassignedByManager = await svc.update('task_done_resolved_case', managerUser, {
+        done: false,
+        assignedTo: 'agent_user_02',
+      });
+      expect(reassignedByManager.done).toBe(false);
+      expect(reassignedByManager.assignedTo).toBe('agent_user_02');
+    });
   });
 });

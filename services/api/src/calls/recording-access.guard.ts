@@ -41,7 +41,7 @@ export class BearerOnlyJwtGuard extends AuthGuard('jwt') {
  * - If an Authorization header is present, it is strictly validated as Bearer JWT first.
  * - If ?ticket= is present, it is strictly validated against RecordingPlaybackTicket.
  * - If both are supplied, both must be valid (and belong to the same tenant).
- * - If neither is supplied, falls back to JwtAuthGuard (Phase 1 legacy ?token= support).
+ * - If neither is supplied, delegates to JwtAuthGuard (Bearer JWT only; ?token= query JWTs are rejected).
  */
 @Injectable()
 export class RecordingAccessGuard extends AuthGuard('jwt') implements CanActivate {

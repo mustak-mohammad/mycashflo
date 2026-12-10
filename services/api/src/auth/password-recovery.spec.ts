@@ -917,6 +917,11 @@ describe('Password Recovery — End-to-End Security & Email Delivery', () => {
           .expect(200);
         expect(meRes.body.id).toBe('user_abc');
 
+        // M-2: Valid ACCESS JWT passed in ?token= query parameter must be rejected (401)
+        await request(httpApp.getHttpServer())
+          .get(`/api/auth/me?token=${encodeURIComponent(loginRes.tokens.accessToken)}`)
+          .expect(401);
+
         // Password reset itself still succeeds using the same PASSWORD_RESET token
         await request(httpApp.getHttpServer())
           .post('/api/auth/reset-password')
