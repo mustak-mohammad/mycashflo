@@ -226,7 +226,7 @@ describe('Super Admin Bootstrap & Governance Security Battery', () => {
       const fixtureUrl = 'postgresql://ci_user:ci_password@localhost:5432/ci_database';
 
       try {
-        writeFileSync(fixturePath, \`DATABASE_URL=\${fixtureUrl}\n\`, 'utf8');
+        writeFileSync(fixturePath, 'DATABASE_URL=' + fixtureUrl + '\n', 'utf8');
         const result = loadBootstrapEnv(fixturePath);
 
         expect(result.loaded).toBe(true);
