@@ -4,9 +4,11 @@ import {
   ConflictException,
   BadRequestException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
+import { AuthService } from '../auth/auth.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import {
   CreateTenantDto,
@@ -26,7 +28,60 @@ export class PlatformService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditLogs: AuditLogsService,
+    @Optional() private readonly authService?: AuthService,
   ) {}
+
+  private async runInTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+    if (typeof this.prisma.$transaction === 'function') {
+      return this.prisma.$transaction(fn);
+    }
+    return fn(this.prisma);
+  }
+
+  private async lockTenantForUpdate(tx: any, tenantId: string): Promise<void> {
+    if (typeof tx?.$queryRaw === 'function') {
+      const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Tenant" WHERE id = ${tenantId} FOR UPDATE
+      `;
+      if (!rows || rows.length === 0) {
+        throw new NotFoundException(`Tenant '${tenantId}' not found`);
+      }
+    }
+  }
+
+  private async lockTenantAndEnsureActiveForShare(tx: any, tenantId: string): Promise<void> {
+    if (typeof tx?.$queryRaw === 'function') {
+      const rows = await tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+        SELECT id, "isActive" FROM "Tenant" WHERE id = ${tenantId} FOR SHARE
+      `;
+      const row = rows?.[0];
+      if (!row || row.isActive === false) {
+        throw new BadRequestException('Cannot activate a user while their workspace is suspended');
+      }
+      return;
+    }
+
+    if (typeof tx?.tenant?.findUnique === 'function') {
+      const userTenant = await tx.tenant.findUnique({
+        where: { id: tenantId },
+        select: { isActive: true },
+      });
+      if (userTenant && userTenant.isActive === false) {
+        throw new BadRequestException('Cannot activate a user while their workspace is suspended');
+      }
+    }
+  }
+
+  private revokeInMemorySessions(userIds: string[]): void {
+    if (userIds.length === 0) return;
+    if (this.authService) {
+      this.authService.revokeUserSessionsInMemory(userIds);
+    } else {
+      for (const uid of userIds) {
+        AuthService.revokeAccessTokensForUser(uid);
+      }
+    }
+  }
 
   /**
    * Platform-wide aggregate metrics across all tenants.
@@ -369,19 +424,52 @@ export class PlatformService {
       }
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data: { isActive: dto.isActive },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        isActive: true,
-        tenantId: true,
-        updatedAt: true,
-      },
-    });
+    const userSelect = {
+      id: true,
+      email: true,
+      name: true,
+      role: true,
+      isActive: true,
+      tenantId: true,
+      updatedAt: true,
+    } as const;
+
+    let updated: any;
+    if (dto.isActive === false) {
+      const tokensValidAfter = AuthService.computeNextRevocationTimestamp(
+        targetUser.tokensValidAfter,
+      );
+      updated = await this.runInTransaction(async (tx) => {
+        const updatedUser = await tx.user.update({
+          where: { id },
+          data: { isActive: false, tokensValidAfter },
+          select: userSelect,
+        });
+        if (typeof tx.refreshToken?.updateMany === 'function') {
+          await tx.refreshToken.updateMany({
+            where: { userId: id, revoked: false },
+            data: { revoked: true },
+          });
+        }
+        return updatedUser;
+      });
+      this.revokeInMemorySessions([id]);
+    } else if (dto.isActive === true) {
+      updated = await this.runInTransaction(async (tx) => {
+        await this.lockTenantAndEnsureActiveForShare(tx, targetUser.tenantId);
+        return tx.user.update({
+          where: { id },
+          data: { isActive: true },
+          select: userSelect,
+        });
+      });
+    } else {
+      updated = await this.prisma.user.update({
+        where: { id },
+        data: { isActive: dto.isActive },
+        select: userSelect,
+      });
+    }
 
     await this.auditLogs.log({
       tenantId: user.tenantId,
@@ -457,10 +545,121 @@ export class PlatformService {
       }
     }
 
-    await this.prisma.user.updateMany({
-      where: { tenantId: id },
-      data: { isActive: dto.isActive },
-    });
+    const preSnapshotUsers = tenant.users || [];
+    let affectedUserCount = preSnapshotUsers.length;
+    if (dto.isActive === false) {
+      const suspendedUserIds = await this.runInTransaction(async (tx) => {
+        await this.lockTenantForUpdate(tx, id);
+
+        const preTxUsersRaw =
+          typeof tx.user?.findMany === 'function'
+            ? await tx.user.findMany({
+                where: { tenantId: id },
+                select: { id: true, tenantId: true, role: true, isActive: true, tokensValidAfter: true },
+              })
+            : [];
+        const preTxUsers = (preTxUsersRaw || []).filter(
+          (u: any) => u?.tenantId === undefined || u.tenantId === id,
+        );
+        const authoritativeUsers = preTxUsers.length > 0 ? preTxUsers : preSnapshotUsers;
+        const superAdminsInTenant = authoritativeUsers.filter(
+          (u: any) => u.role === UserRole.SUPER_ADMIN && u.isActive,
+        );
+        if (superAdminsInTenant.length > 0 && typeof tx.user?.count === 'function') {
+          const totalActiveSuperAdmins = await tx.user.count({
+            where: { role: UserRole.SUPER_ADMIN, isActive: true },
+          });
+          if (totalActiveSuperAdmins - superAdminsInTenant.length < 1) {
+            throw new BadRequestException('Cannot suspend tenant containing the only active Super Admin');
+          }
+        }
+
+        if (typeof tx.tenant?.update === 'function') {
+          await tx.tenant.update({
+            where: { id },
+            data: { isActive: false },
+          });
+        }
+
+        const combinedForTimestamp = [...preSnapshotUsers, ...preTxUsers];
+        const tokensValidAfter = AuthService.computeBatchRevocationTimestamp(combinedForTimestamp);
+
+        await tx.user.updateMany({
+          where: { tenantId: id },
+          data: { isActive: false, tokensValidAfter },
+        });
+
+        if (typeof tx.workspaceInvitation?.updateMany === 'function') {
+          await tx.workspaceInvitation.updateMany({
+            where: { tenantId: id, acceptedAt: null, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        }
+
+        const preTxIdSet = new Set(
+          [...preSnapshotUsers, ...preTxUsers]
+            .map((u: any) => u?.id)
+            .filter((uid: unknown): uid is string => typeof uid === 'string' && uid.length > 0),
+        );
+
+        const postTxUsersRaw =
+          typeof tx.user?.findMany === 'function'
+            ? await tx.user.findMany({
+                where: { tenantId: id },
+                select: { id: true, tenantId: true, tokensValidAfter: true },
+              })
+            : [];
+        const postTxUsers = (postTxUsersRaw || []).filter(
+          (u: any) => u?.tenantId === undefined || u.tenantId === id,
+        );
+        const hasLateJoiner = postTxUsers.some(
+          (u: any) => typeof u?.id === 'string' && !preTxIdSet.has(u.id),
+        );
+        if (hasLateJoiner) {
+          const refreshedValidAfter = AuthService.computeBatchRevocationTimestamp([
+            ...combinedForTimestamp,
+            ...postTxUsers,
+          ]);
+          await tx.user.updateMany({
+            where: { tenantId: id },
+            data: { isActive: false, tokensValidAfter: refreshedValidAfter },
+          });
+        }
+
+        const idSet = new Set<string>();
+        for (const u of [...combinedForTimestamp, ...postTxUsers]) {
+          if (typeof u?.id === 'string' && u.id) {
+            idSet.add(u.id);
+          }
+        }
+        const txUserIds = Array.from(idSet);
+
+        if (txUserIds.length > 0 && typeof tx.refreshToken?.updateMany === 'function') {
+          await tx.refreshToken.updateMany({
+            where: { userId: { in: txUserIds }, revoked: false },
+            data: { revoked: true },
+          });
+        }
+
+        return txUserIds;
+      });
+      affectedUserCount = suspendedUserIds.length;
+      this.revokeInMemorySessions(suspendedUserIds);
+    } else {
+      await this.runInTransaction(async (tx) => {
+        await this.lockTenantForUpdate(tx, id);
+        if (typeof tx.tenant?.update === 'function') {
+          await tx.tenant.update({
+            where: { id },
+            data: { isActive: true },
+          });
+        }
+        await tx.user.updateMany({
+          where: { tenantId: id },
+          data: { isActive: dto.isActive },
+        });
+      });
+    }
 
     await this.auditLogs.log({
       tenantId: user.tenantId,
@@ -475,7 +674,7 @@ export class PlatformService {
       success: true,
       tenantId: id,
       isActive: dto.isActive,
-      affectedUsers: tenant.users.length,
+      affectedUsers: affectedUserCount,
     };
   }
 

@@ -5,6 +5,10 @@ import { IsOptional, IsEnum, IsString, IsBoolean, IsDateString, IsNumber } from 
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type, Transform } from 'class-transformer';
 import { CasePriority } from '@prisma/client';
+import {
+  isCollectionCaseActiveStatus,
+  isCustomerAssignedToAgent,
+} from '../common/agent-assignment.util.js';
 
 export class FollowUpQueryDto {
   @ApiPropertyOptional({ default: 1 })
@@ -234,20 +238,27 @@ export class FollowUpsService {
   async create(user: AuthUser, dto: CreateFollowUpDto) {
     const { tenantId, userId, role } = user;
 
-    let effectiveCustomerId = dto.customerId;
+    let effectiveCustomerId = dto.customerId?.trim() || undefined;
+    if (dto.customerId !== undefined && !effectiveCustomerId) {
+      throw new BadRequestException('Invalid customerId');
+    }
+    const cleanCaseId = dto.collectionCaseId?.trim() || undefined;
+    if (dto.collectionCaseId !== undefined && !cleanCaseId) {
+      throw new BadRequestException('Invalid collectionCaseId');
+    }
     let colCase: any = null;
 
-    if (dto.collectionCaseId) {
+    if (cleanCaseId) {
       colCase = await this.prisma.collectionCase.findFirst({
-        where: { id: dto.collectionCaseId, tenantId },
+        where: { id: cleanCaseId, tenantId },
       });
       if (!colCase) {
         throw new NotFoundException('Collection case not found in current tenant');
       }
 
-      if (dto.customerId) {
+      if (effectiveCustomerId) {
         const customer = await this.prisma.customer.findFirst({
-          where: { id: dto.customerId, tenantId },
+          where: { id: effectiveCustomerId, tenantId },
         });
         if (!customer) {
           throw new NotFoundException('Customer not found in current tenant');
@@ -259,15 +270,31 @@ export class FollowUpsService {
         effectiveCustomerId = colCase.customerId;
       }
 
-      if (role === 'AGENT' && colCase.assignedTo && colCase.assignedTo !== userId) {
-        throw new ForbiddenException('Access denied: You are not assigned to this collection case');
+      if (role === 'AGENT') {
+        if (colCase.assignedTo !== userId) {
+          throw new ForbiddenException('Access denied: You are not assigned to this collection case');
+        }
+        if (colCase.status !== undefined && !isCollectionCaseActiveStatus(colCase.status)) {
+          throw new ForbiddenException('Access denied: Collection case is not active');
+        }
       }
-    } else if (dto.customerId) {
+    } else if (effectiveCustomerId) {
       const customer = await this.prisma.customer.findFirst({
-        where: { id: dto.customerId, tenantId },
+        where: { id: effectiveCustomerId, tenantId },
       });
       if (!customer) {
         throw new NotFoundException('Customer not found in current tenant');
+      }
+      if (role === 'AGENT') {
+        const isAssigned = await isCustomerAssignedToAgent(
+          this.prisma,
+          tenantId,
+          userId,
+          customer.id,
+        );
+        if (!isAssigned) {
+          throw new ForbiddenException('Access denied: You are not assigned to this customer');
+        }
       }
       effectiveCustomerId = customer.id;
     }
@@ -291,7 +318,7 @@ export class FollowUpsService {
         description: dto.description,
         dueDate: new Date(dto.dueDate),
         priority: dto.priority ?? CasePriority.MEDIUM,
-        collectionCaseId: dto.collectionCaseId ? colCase.id : undefined,
+        collectionCaseId: cleanCaseId ? colCase.id : undefined,
         customerId: effectiveCustomerId,
         assignedTo,
         tenantId,
@@ -326,11 +353,60 @@ export class FollowUpsService {
   async update(id: string, user: AuthUser, dto: UpdateFollowUpDto) {
     const task = await this.findOne(id, user);
 
-    let assignedTo = task.assignedTo;
-    if (dto.assignedTo !== undefined && dto.assignedTo !== task.assignedTo) {
-      if (user.role === 'AGENT' && dto.assignedTo !== user.userId) {
+    if (user.role === 'AGENT') {
+      if ((dto as any).customerId !== undefined || (dto as any).collectionCaseId !== undefined) {
+        throw new ForbiddenException(
+          'Agents are not authorized to modify task customer or collection case links',
+        );
+      }
+      if (dto.assignedTo !== undefined && dto.assignedTo !== user.userId) {
         throw new ForbiddenException('Agents are not authorized to reassign tasks to other users');
       }
+
+      if (task.done === true && dto.done === false) {
+        const linkedCase =
+          task.collectionCase ??
+          (task.collectionCaseId && typeof this.prisma.collectionCase?.findFirst === 'function'
+            ? await this.prisma.collectionCase.findFirst({
+                where: { id: task.collectionCaseId, tenantId: user.tenantId },
+              })
+            : null);
+
+        if (task.collectionCaseId) {
+          if (!linkedCase || linkedCase.assignedTo !== user.userId) {
+            throw new ForbiddenException(
+              'Access denied: You are not assigned to the underlying collection case',
+            );
+          }
+          if (linkedCase.status !== undefined && !isCollectionCaseActiveStatus(linkedCase.status)) {
+            throw new ForbiddenException(
+              'Access denied: Cannot reopen a task for an inactive collection case',
+            );
+          }
+        }
+
+        const underlyingCustomerId =
+          (task.customerId?.trim() || undefined) ??
+          (linkedCase?.customerId?.trim() || undefined);
+
+        if (underlyingCustomerId) {
+          const isAssigned = await isCustomerAssignedToAgent(
+            this.prisma,
+            user.tenantId,
+            user.userId,
+            underlyingCustomerId,
+          );
+          if (!isAssigned) {
+            throw new ForbiddenException(
+              'Access denied: Underlying customer assignment is no longer valid',
+            );
+          }
+        }
+      }
+    }
+
+    let assignedTo = task.assignedTo;
+    if (dto.assignedTo !== undefined && dto.assignedTo !== task.assignedTo) {
       if (user.role !== 'AGENT' && dto.assignedTo) {
         const assignee = await this.prisma.user.findFirst({
           where: { id: dto.assignedTo, tenantId: user.tenantId, isActive: true },

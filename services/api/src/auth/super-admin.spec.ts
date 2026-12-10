@@ -172,6 +172,10 @@ describe('Super Admin Role & Platform Access Security Battery', () => {
           ]),
           count: vi.fn().mockResolvedValue(1),
         },
+        refreshToken: {
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        $transaction: vi.fn(async (fn: (tx: any) => Promise<any>) => fn(mockPrisma)),
         $queryRaw: vi.fn().mockResolvedValue([{ 1: 1 }]),
       };
 
@@ -306,7 +310,11 @@ describe('Super Admin Role & Platform Access Security Battery', () => {
       expect(res.isActive).toBe(false);
       expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
         where: { tenantId: 't_suspend' },
-        data: { isActive: false },
+        data: { isActive: false, tokensValidAfter: expect.any(Date) },
+      });
+      expect(mockPrisma.refreshToken.updateMany).toHaveBeenCalledWith({
+        where: { userId: { in: ['u_t1'] }, revoked: false },
+        data: { revoked: true },
       });
       expect(mockAudit.log).toHaveBeenCalledWith(
         expect.objectContaining({

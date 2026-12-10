@@ -128,12 +128,13 @@ export class UsersService {
     }
 
     const revokesSessions = dto.password !== undefined || dto.isActive === false;
+    const reactivatesUser = dto.isActive === true;
+    const requiresTransaction = revokesSessions || reactivatesUser;
+
     if (revokesSessions) {
-      const existingValidAfterMs = targetUser.tokensValidAfter
-        ? targetUser.tokensValidAfter.getTime()
-        : 0;
-      // +1ms guarantees tokens minted earlier in the same millisecond satisfy iatMs < tokensValidAfter
-      data.tokensValidAfter = new Date(Math.max(Date.now() + 1, existingValidAfterMs + 1));
+      data.tokensValidAfter = AuthService.computeNextRevocationTimestamp(
+        targetUser.tokensValidAfter,
+      );
     }
 
     const userSelect = {
@@ -145,17 +146,44 @@ export class UsersService {
       updatedAt: true,
     } as const;
 
-    const updated = revokesSessions
+    const updated = requiresTransaction
       ? await this.prisma.$transaction(async (tx) => {
+          // Lock order matches updateTenantStatus: Tenant (FOR SHARE) -> User -> RefreshToken
+          if (reactivatesUser) {
+            if (typeof tx?.$queryRaw === 'function') {
+              const rows = await tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+                SELECT id, "isActive" FROM "Tenant" WHERE id = ${targetUser.tenantId} FOR SHARE
+              `;
+              const row = rows?.[0];
+              if (!row || row.isActive === false) {
+                throw new BadRequestException(
+                  'Cannot activate a user while their workspace is suspended',
+                );
+              }
+            } else if (typeof tx?.tenant?.findUnique === 'function') {
+              const userTenant = await tx.tenant.findUnique({
+                where: { id: targetUser.tenantId },
+                select: { isActive: true },
+              });
+              if (userTenant && userTenant.isActive === false) {
+                throw new BadRequestException(
+                  'Cannot activate a user while their workspace is suspended',
+                );
+              }
+            }
+          }
+
           const updatedUser = await tx.user.update({
             where: { id },
             data,
             select: userSelect,
           });
-          await tx.refreshToken.updateMany({
-            where: { userId: id, revoked: false },
-            data: { revoked: true },
-          });
+          if (revokesSessions) {
+            await tx.refreshToken.updateMany({
+              where: { userId: id, revoked: false },
+              data: { revoked: true },
+            });
+          }
           return updatedUser;
         })
       : await this.prisma.user.update({
@@ -216,6 +244,24 @@ export class UsersService {
     const expiresAt = new Date(Date.now() + INVITATION_TTL_MS);
 
     const created = await this.prisma.$transaction(async (tx) => {
+      if (typeof tx?.$queryRaw === 'function') {
+        const tenantRows = await tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+          SELECT id, "isActive" FROM "Tenant" WHERE id = ${adminUser.tenantId} FOR SHARE
+        `;
+        const tenantRow = tenantRows?.[0];
+        if (!tenantRow || tenantRow.isActive === false) {
+          throw new ForbiddenException('Workspace account has been suspended');
+        }
+      } else if (typeof tx?.tenant?.findUnique === 'function') {
+        const t = await tx.tenant.findUnique({
+          where: { id: adminUser.tenantId },
+          select: { isActive: true },
+        });
+        if (t && t.isActive === false) {
+          throw new ForbiddenException('Workspace account has been suspended');
+        }
+      }
+
       // Supersede any existing pending invitation for the same email in this tenant
       await tx.workspaceInvitation.updateMany({
         where: {

@@ -137,10 +137,24 @@ export class AuthService {
     return `${base || 'workspace'}-${suffix}`;
   }
 
-  private nextRevocationTimestamp(existingValidAfter?: Date | null): Date {
+  public static computeNextRevocationTimestamp(existingValidAfter?: Date | null): Date {
     const existingMs = existingValidAfter ? existingValidAfter.getTime() : 0;
     // +1ms guarantees tokens minted earlier in the same millisecond satisfy iatMs < tokensValidAfter
     return new Date(Math.max(Date.now() + 1, existingMs + 1));
+  }
+
+  public static computeBatchRevocationTimestamp(
+    users: Array<{ tokensValidAfter?: Date | null }>,
+  ): Date {
+    const maxExistingMs = users.reduce((max, u) => {
+      const ms = u?.tokensValidAfter ? u.tokensValidAfter.getTime() : 0;
+      return Math.max(max, ms);
+    }, 0);
+    return new Date(Math.max(Date.now() + 1, maxExistingMs + 1));
+  }
+
+  private nextRevocationTimestamp(existingValidAfter?: Date | null): Date {
+    return AuthService.computeNextRevocationTimestamp(existingValidAfter);
   }
 
   private nextTokenIatMs(tokensValidAfter?: Date | null): number {
@@ -148,7 +162,21 @@ export class AuthService {
     return Math.max(Date.now(), validAfterMs + 1);
   }
 
+  private cacheEpoch = 0;
+  private readonly userCacheRevocationEpoch = new Map<string, number>();
+
   private clearRotatedTokenCacheForUser(userId: string): void {
+    const nextEpoch = ++this.cacheEpoch;
+    this.userCacheRevocationEpoch.set(userId, nextEpoch);
+    if (this.userCacheRevocationEpoch.size > 2000) {
+      const excess = this.userCacheRevocationEpoch.size - 1000;
+      let removed = 0;
+      for (const key of this.userCacheRevocationEpoch.keys()) {
+        if (key !== userId && removed++ < excess) {
+          this.userCacheRevocationEpoch.delete(key);
+        }
+      }
+    }
     for (const [hash, entry] of this.recentlyRotatedTokens.entries()) {
       if (entry.userId === userId) {
         this.recentlyRotatedTokens.delete(hash);
@@ -156,13 +184,72 @@ export class AuthService {
     }
   }
 
+  private async runInTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+    if (typeof this.prisma.$transaction === 'function') {
+      return this.prisma.$transaction(fn);
+    }
+    return fn(this.prisma);
+  }
+
+  private async lockAndVerifyTenantActive(
+    tx: any,
+    tenantId: string,
+    mode: 'FOR UPDATE' | 'FOR SHARE' = 'FOR SHARE',
+    onSuspended: () => Error = () => new UnauthorizedException('Workspace account has been suspended'),
+  ): Promise<void> {
+    if (typeof tx?.$queryRaw === 'function') {
+      const rows =
+        mode === 'FOR UPDATE'
+          ? await tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+              SELECT id, "isActive" FROM "Tenant" WHERE id = ${tenantId} FOR UPDATE
+            `
+          : await tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+              SELECT id, "isActive" FROM "Tenant" WHERE id = ${tenantId} FOR SHARE
+            `;
+      const row = rows?.[0];
+      if (!row || row.isActive === false) {
+        throw onSuspended();
+      }
+      return;
+    }
+
+    if (typeof tx?.tenant?.findUnique === 'function') {
+      const tenant = await tx.tenant.findUnique({
+        where: { id: tenantId },
+        select: { id: true, isActive: true },
+      });
+      if (tenant && tenant.isActive === false) {
+        throw onSuspended();
+      }
+    }
+  }
+
+  private isRefreshPayloadRevokedByTokensValidAfter(
+    payload: { iatMs?: unknown; iat?: unknown },
+    tokensValidAfter?: Date | null,
+  ): boolean {
+    if (!tokensValidAfter) return false;
+    const validAfterMs = tokensValidAfter.getTime();
+    if (typeof payload?.iatMs === 'number') {
+      return payload.iatMs < validAfterMs;
+    }
+    if (typeof payload?.iat === 'number') {
+      const validAfterSec = Math.floor(validAfterMs / 1000);
+      return payload.iat <= validAfterSec;
+    }
+    return false;
+  }
+
   /**
    * Immediately revokes in-memory access tokens and recently-rotated refresh-token grace cache
-   * entries for a user (used after admin password resets or account deactivation).
+   * entries for one or more users (used after admin password resets or user/tenant suspension).
    */
-  public revokeUserSessionsInMemory(userId: string): void {
-    AuthService.revokeAccessTokensForUser(userId);
-    this.clearRotatedTokenCacheForUser(userId);
+  public revokeUserSessionsInMemory(target: string | string[]): void {
+    const userIds = Array.isArray(target) ? target : [target];
+    for (const userId of userIds) {
+      AuthService.revokeAccessTokensForUser(userId);
+      this.clearRotatedTokenCacheForUser(userId);
+    }
   }
 
   private isPrismaErrorCode(err: unknown, code: 'P2002' | 'P2025' | 'P2003'): boolean {
@@ -310,13 +397,37 @@ export class AuthService {
       throw new UnauthorizedException('Email verification required before signing in');
     }
 
-    // Legacy deactivated accounts and any other inactive/unverified state receive a generic rejection without offering verification
-    if (!matchedCandidate.isActive || matchedCandidate.emailVerifiedAt === null) {
+    // Legacy deactivated accounts, suspended workspaces, and any other inactive/unverified state receive a generic rejection without offering verification
+    if (
+      !matchedCandidate.isActive ||
+      matchedCandidate.emailVerifiedAt === null ||
+      (matchedCandidate as any).tenant?.isActive === false
+    ) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    const user = matchedCandidate;
-    const tokens = await this.issueTokens(user.id, user.tenantId, user.role, user.tokensValidAfter);
+    const { user, tokens } = await this.runInTransaction(async (tx) => {
+      await this.lockAndVerifyTenantActive(
+        tx,
+        matchedCandidate.tenantId,
+        'FOR SHARE',
+        () => new UnauthorizedException('Invalid email or password'),
+      );
+      const freshUser = await tx.user.findFirst({
+        where: { id: matchedCandidate.id },
+      });
+      if (!freshUser || !freshUser.isActive || freshUser.emailVerifiedAt === null) {
+        throw new UnauthorizedException('Invalid email or password');
+      }
+      const issued = await this.issueTokens(
+        freshUser.id,
+        freshUser.tenantId,
+        freshUser.role,
+        freshUser.tokensValidAfter,
+        tx,
+      );
+      return { user: freshUser, tokens: issued };
+    });
 
     this.logger.log(`User ${user.email} logged in (tenant: ${user.tenantId})`);
 
@@ -767,6 +878,13 @@ export class AuthService {
         throw new BadRequestException('Invalid or expired email verification token');
       }
 
+      await this.lockAndVerifyTenantActive(
+        tx,
+        record.tenantId,
+        'FOR SHARE',
+        () => new ForbiddenException('Workspace account has been suspended'),
+      );
+
       if (record.user.emailVerifiedAt !== null) {
         throw new BadRequestException('Email verification token has already been used');
       }
@@ -856,8 +974,8 @@ export class AuthService {
 
       const latestToken = user?.emailVerificationTokens?.[0];
 
-      // Strictly never issue verification links for legacy deactivated accounts without signup token history
-      if (!user || !latestToken) {
+      // Strictly never issue verification links for legacy deactivated accounts without signup token history or suspended tenants
+      if (!user || !latestToken || (user.tenant as any)?.isActive === false) {
         this.logger.log(`Resend verification skipped for ineligible or missing email (emailHash=${emailHashPrefix})`);
         return null;
       }
@@ -958,24 +1076,38 @@ export class AuthService {
           where: { tokenHash },
         });
 
+        if (!invitation) {
+          throw new BadRequestException('Invalid, expired, or revoked workspace invitation');
+        }
+
+        // Serialize against concurrent tenant suspension via Tenant FOR SHARE lock BEFORE claiming or inserting
+        await this.lockAndVerifyTenantActive(
+          tx,
+          invitation.tenantId,
+          'FOR SHARE',
+          () => new ForbiddenException('Workspace account has been suspended'),
+        );
+
+        const freshInvitation =
+          (await tx.workspaceInvitation.findUnique({ where: { id: invitation.id } })) ?? invitation;
+
         if (
-          !invitation ||
-          invitation.revokedAt !== null ||
-          invitation.acceptedAt !== null ||
-          invitation.expiresAt <= now
+          freshInvitation.revokedAt !== null ||
+          freshInvitation.acceptedAt !== null ||
+          freshInvitation.expiresAt <= now
         ) {
           throw new BadRequestException('Invalid, expired, or revoked workspace invitation');
         }
 
         // Enforce invite role allowlist strictly from server-stored record (never from client)
-        if (invitation.role !== UserRole.AGENT && invitation.role !== UserRole.MANAGER) {
+        if (freshInvitation.role !== UserRole.AGENT && freshInvitation.role !== UserRole.MANAGER) {
           throw new ForbiddenException('Invitation role is not permitted');
         }
 
         // Atomic single-use claim to prevent concurrent acceptance races
         const claim = await tx.workspaceInvitation.updateMany({
           where: {
-            id: invitation.id,
+            id: freshInvitation.id,
             acceptedAt: null,
             revokedAt: null,
             expiresAt: { gt: now },
@@ -1045,7 +1177,13 @@ export class AuthService {
   }
 
   // ── Issue JWT pair ─────────────────────────────────────────────────────────
-  async issueTokens(userId: string, tenantId: string, role: string, tokensValidAfter?: Date | null) {
+  async issueTokens(
+    userId: string,
+    tenantId: string,
+    role: string,
+    tokensValidAfter?: Date | null,
+    db: any = this.prisma,
+  ) {
     const accessSecret = this.config.get<string>('JWT_ACCESS_SECRET');
     const refreshSecret = this.config.get<string>('JWT_REFRESH_SECRET');
     if (!accessSecret || !refreshSecret) {
@@ -1079,7 +1217,7 @@ export class AuthService {
     // Store deterministic SHA-256 token hash in DB so it can be indexed and safely queried
     const tokenHash = this.hashToken(refreshToken);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await this.prisma.refreshToken.create({
+    await db.refreshToken.create({
       data: { token: tokenHash, userId, expiresAt },
     });
 
@@ -1117,6 +1255,8 @@ export class AuthService {
   }
 
   private async performTokenRefresh(rawRefreshToken: string, tokenHash: string) {
+    const startEpoch = this.cacheEpoch;
+
     // 1. Verify Signature and Expiry with Configured Refresh Secret
     let payload: any;
     try {
@@ -1170,6 +1310,20 @@ export class AuthService {
 
       const graceEntry = this.recentlyRotatedTokens.get(tokenHash);
       if (gracePeriodMs > 0 && graceEntry && Date.now() - graceEntry.rotatedAt < gracePeriodMs) {
+        const currentUser = await this.prisma.user.findFirst({
+          where: { id: userId },
+          include: { tenant: { select: { isActive: true } } },
+        });
+        if (
+          !currentUser ||
+          !currentUser.isActive ||
+          currentUser.emailVerifiedAt === null ||
+          (currentUser.tenant as any)?.isActive === false ||
+          this.isRefreshPayloadRevokedByTokensValidAfter(payload, currentUser.tokensValidAfter)
+        ) {
+          this.clearRotatedTokenCacheForUser(userId);
+          throw new UnauthorizedException('Refresh token has been revoked or user suspended');
+        }
         this.logger.log(
           `Refresh token race condition mitigated within ${gracePeriodMs / 1000}s grace period for user ${userId}. Returning rotated tokens.`,
         );
@@ -1192,20 +1346,48 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token has expired');
     }
 
-    // 5. Atomic Token Rotation within Database Transaction
-    return await this.prisma.$transaction(async (tx) => {
+    // 5. Atomic Token Rotation within Database Transaction (Global Lock Order: Tenant -> RefreshToken -> User)
+    const userRef = await this.prisma.user.findFirst({
+      where: { id: userId },
+      select: { id: true, tenantId: true },
+    });
+    if (!userRef) {
+      throw new UnauthorizedException('User account not found, inactive, or unverified');
+    }
+
+    const result = await this.runInTransaction(async (tx) => {
+      await this.lockAndVerifyTenantActive(
+        tx,
+        userRef.tenantId,
+        'FOR SHARE',
+        () => new UnauthorizedException('Workspace account has been suspended'),
+      );
+
+      if (typeof tx.$queryRaw === 'function') {
+        const tokenRows = await tx.$queryRaw<Array<{ id: string; revoked: boolean }>>`
+          SELECT id, revoked FROM "RefreshToken" WHERE id = ${storedToken.id} FOR UPDATE
+        `;
+        const rtRow = tokenRows?.[0];
+        if (!rtRow || rtRow.revoked) {
+          throw new UnauthorizedException('Refresh token has been revoked or reused');
+        }
+      }
+
       // Mark current token as revoked
       await tx.refreshToken.update({
         where: { id: storedToken.id },
         data: { revoked: true },
       });
 
-      // Verify active, verified user
+      // Verify active, verified user and tokensValidAfter cutoff under Tenant lock
       const user = await tx.user.findFirst({
         where: { id: userId, isActive: true },
       });
-      if (!user || user.emailVerifiedAt === null) {
+      if (!user || user.emailVerifiedAt === null || (user as any).tenant?.isActive === false) {
         throw new UnauthorizedException('User account not found, inactive, or unverified');
+      }
+      if (this.isRefreshPayloadRevokedByTokensValidAfter(payload, user.tokensValidAfter)) {
+        throw new UnauthorizedException('Refresh token has been revoked due to session invalidation');
       }
 
       // Generate rotated token pair
@@ -1241,18 +1423,21 @@ export class AuthService {
 
       this.logger.log(`Refresh token successfully rotated for user ${user.id}`);
 
-      const result = {
+      return {
         tokens: {
           accessToken: newAccessToken,
           refreshToken: newRefreshToken,
           expiresIn: 3600,
         },
       };
+    });
 
+    // Populate grace cache strictly post-commit and ONLY if no session revocation occurred while refresh was in flight
+    if ((this.userCacheRevocationEpoch.get(userId) ?? 0) <= startEpoch) {
       this.recentlyRotatedTokens.set(tokenHash, {
         tokens: result.tokens,
         rotatedAt: Date.now(),
-        userId: user.id,
+        userId,
       });
 
       // Cleanup entries older than 2 * ROTATION_GRACE_PERIOD_MS if map grows
@@ -1264,9 +1449,9 @@ export class AuthService {
           }
         }
       }
+    }
 
-      return result;
-    });
+    return result;
   }
 
   // ── Logout & Session Revocation ──────────────────────────────────────────

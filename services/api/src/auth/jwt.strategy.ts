@@ -43,10 +43,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         : crypto.randomBytes(32).toString('hex');
 
     super({
-      jwtFromRequest: ExtractJwt.fromExtractors([
-        ExtractJwt.fromAuthHeaderAsBearerToken(),
-        ExtractJwt.fromUrlQueryParameter('token'),
-      ]),
+      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
       secretOrKey,
     });
@@ -58,7 +55,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('Invalid access token type');
     }
 
-    // 1. Persistent, cross-instance user status, verification, and revocation check
+    // 1. Persistent, cross-instance user and tenant status, verification, and revocation check
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
       select: {
@@ -68,11 +65,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         isActive: true,
         emailVerifiedAt: true,
         tokensValidAfter: true,
+        tenant: { select: { isActive: true } },
       },
     });
 
     if (!user || !user.isActive) {
       throw new UnauthorizedException('User account is inactive or not found');
+    }
+
+    if (user.tenant?.isActive === false) {
+      throw new UnauthorizedException('Workspace account has been suspended');
     }
 
     if (user.emailVerifiedAt === null) {

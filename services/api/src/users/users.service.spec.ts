@@ -36,10 +36,14 @@ function hashToken(raw: string): string {
 }
 
 function createStatefulHarness() {
+  const tenants = new Map<string, { id: string; isActive: boolean }>();
   const users = new Map<string, UserRecord>();
   const refreshTokens = new Map<string, RefreshTokenRecord>();
 
   const seedUser = (overrides: Partial<UserRecord> & { id: string; tenantId: string; email: string }): UserRecord => {
+    if (!tenants.has(overrides.tenantId)) {
+      tenants.set(overrides.tenantId, { id: overrides.tenantId, isActive: true });
+    }
     const record: UserRecord = {
       name: 'User',
       passwordHash: bcrypt.hashSync('InitialPass!2026', 4),
@@ -55,6 +59,12 @@ function createStatefulHarness() {
   };
 
   const prisma: any = {
+    tenant: {
+      findUnique: vi.fn(async ({ where }: any) => {
+        const t = tenants.get(where.id);
+        return t ? { ...t } : null;
+      }),
+    },
     user: {
       findFirst: vi.fn(async ({ where }: any) => {
         for (const u of users.values()) {
@@ -175,6 +185,7 @@ function createStatefulHarness() {
   const usersService = new UsersService(prisma, auditLogs, undefined, authService);
 
   return {
+    tenants,
     users,
     refreshTokens,
     seedUser,
@@ -363,7 +374,7 @@ describe('UsersService Admin Password & Account-Status Session Revocation', () =
     ).rejects.toThrow(UnauthorizedException);
   });
 
-  it('preserves active sessions when updating unrelated profile fields (name, role, or isActive: true)', async () => {
+  it('preserves active sessions when updating unrelated profile fields or keeping an active user enabled', async () => {
     const admin = harness.seedUser({
       id: 'admin-1',
       tenantId: 'tenant-1',
@@ -385,11 +396,19 @@ describe('UsersService Admin Password & Account-Status Session Revocation', () =
     await harness.usersService.update(
       'agent-1',
       { userId: admin.id, tenantId: admin.tenantId, role: admin.role },
-      { name: 'Updated Name', role: UserRole.MANAGER, isActive: true },
+      { name: 'Updated Name', role: UserRole.MANAGER },
     );
 
     expect(harness.users.get('agent-1')!.tokensValidAfter).toBeNull();
     expect(harness.prisma.$transaction).not.toHaveBeenCalled();
+
+    await harness.usersService.update(
+      'agent-1',
+      { userId: admin.id, tenantId: admin.tenantId, role: admin.role },
+      { isActive: true },
+    );
+    expect(harness.prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(harness.users.get('agent-1')!.tokensValidAfter).toBeNull();
     await expect(harness.jwtStrategy.validate(payload)).resolves.toMatchObject({
       userId: 'agent-1',
       role: UserRole.MANAGER,
@@ -397,6 +416,33 @@ describe('UsersService Admin Password & Account-Status Session Revocation', () =
     await expect(harness.authService.refresh(session.refreshJwt)).resolves.toHaveProperty(
       'tokens.accessToken',
     );
+  });
+
+  it('rejects reactivating an individual user via UsersService.update when workspace Tenant.isActive is false', async () => {
+    const admin = harness.seedUser({
+      id: 'admin-1',
+      tenantId: 'tenant-1',
+      email: 'admin@acme.test',
+      role: UserRole.ADMIN,
+    });
+    harness.seedUser({
+      id: 'agent-1',
+      tenantId: 'tenant-1',
+      email: 'agent@acme.test',
+      role: UserRole.AGENT,
+      isActive: false,
+    });
+    harness.tenants.get('tenant-1')!.isActive = false;
+
+    await expect(
+      harness.usersService.update(
+        'agent-1',
+        { userId: admin.id, tenantId: admin.tenantId, role: admin.role },
+        { isActive: true },
+      ),
+    ).rejects.toThrow('Cannot activate a user while their workspace is suspended');
+    expect(harness.prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(harness.users.get('agent-1')!.isActive).toBe(false);
   });
 
   it('preserves tenant isolation and last-admin protection without revoking sessions on failure', async () => {

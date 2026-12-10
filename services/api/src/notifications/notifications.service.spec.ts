@@ -4,7 +4,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { NotificationChannel, NotifStatus, PaymentMethod, PaymentStatus, ConsentState } from '@prisma/client';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
 describe('NotificationsService', () => {
   let service: NotificationsService;
@@ -1916,6 +1916,193 @@ describe('NotificationsService', () => {
 
       expect(mockIntegrations.email.send).not.toHaveBeenCalled();
       expect(mockPrisma.notification.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('H-2: Tenant Isolation & AGENT Object-Level Scoping on findAll / findOne', () => {
+    const createStatefulNotificationHarness = () => {
+      const notifications = [
+        {
+          id: 'notif_assigned_1',
+          tenantId: 'tenant_1',
+          customerId: 'cust_assigned',
+          channel: NotificationChannel.EMAIL,
+          status: NotifStatus.SENT,
+          createdAt: new Date('2026-12-01T10:00:00Z'),
+          customer: { id: 'cust_assigned', name: 'Assigned Corp', email: 'a@corp.test', phone: '+911', company: 'Assigned' },
+        },
+        {
+          id: 'notif_unassigned_1',
+          tenantId: 'tenant_1',
+          customerId: 'cust_unassigned',
+          channel: NotificationChannel.EMAIL,
+          status: NotifStatus.SENT,
+          createdAt: new Date('2026-12-02T10:00:00Z'),
+          customer: { id: 'cust_unassigned', name: 'Unassigned Corp', email: 'u@corp.test', phone: '+912', company: 'Unassigned' },
+        },
+        {
+          id: 'notif_system_null',
+          tenantId: 'tenant_1',
+          customerId: null,
+          channel: NotificationChannel.EMAIL,
+          status: NotifStatus.SENT,
+          createdAt: new Date('2026-12-03T10:00:00Z'),
+          customer: null,
+        },
+        {
+          id: 'notif_other_tenant',
+          tenantId: 'tenant_2',
+          customerId: 'cust_foreign',
+          channel: NotificationChannel.EMAIL,
+          status: NotifStatus.SENT,
+          createdAt: new Date('2026-12-04T10:00:00Z'),
+          customer: { id: 'cust_foreign', name: 'Foreign Corp', email: 'f@corp.test', phone: '+913', company: 'Foreign' },
+        },
+      ];
+
+      const matchesFilter = (row: any, where: any) => {
+        if (where.tenantId && row.tenantId !== where.tenantId) return false;
+        if (where.channel && row.channel !== where.channel) return false;
+        if (where.status && row.status !== where.status) return false;
+        if (where.customerId !== undefined) {
+          if (typeof where.customerId === 'string') {
+            if (row.customerId !== where.customerId) return false;
+          } else if (Array.isArray(where.customerId?.in)) {
+            if (row.customerId === null || !where.customerId.in.includes(row.customerId)) return false;
+          }
+        }
+        return true;
+      };
+
+      const prisma: any = {
+        collectionCase: {
+          findMany: vi.fn(async ({ where }: any) => {
+            if (where.tenantId === 'tenant_1' && where.assignedTo === 'agent_1') {
+              return [{ customerId: 'cust_assigned' }];
+            }
+            return [];
+          }),
+        },
+        followUpTask: {
+          findMany: vi.fn().mockResolvedValue([]),
+        },
+        notification: {
+          findMany: vi.fn(async ({ where, skip = 0, take = 20 }: any) => {
+            return notifications.filter((n) => matchesFilter(n, where)).slice(skip, skip + take);
+          }),
+          count: vi.fn(async ({ where }: any) => {
+            return notifications.filter((n) => matchesFilter(n, where)).length;
+          }),
+          findFirst: vi.fn(async ({ where }: any) => {
+            return notifications.find((n) => n.id === where.id && n.tenantId === where.tenantId) ?? null;
+          }),
+        },
+      };
+
+      const scopedService = new NotificationsService(
+        prisma as PrismaService,
+        mockAuditLogs,
+        mockIntegrations,
+      );
+      return { scopedService };
+    };
+
+    const agent1: AuthUser = { userId: 'agent_1', tenantId: 'tenant_1', role: 'AGENT' };
+    const unassignedAgent: AuthUser = { userId: 'agent_2', tenantId: 'tenant_1', role: 'AGENT' };
+    const manager1: AuthUser = { userId: 'mgr_1', tenantId: 'tenant_1', role: 'MANAGER' };
+    const admin1: AuthUser = { userId: 'admin_1', tenantId: 'tenant_1', role: 'ADMIN' };
+
+    it('1. AGENT list returns strictly assigned-customer notifications and excludes unassigned, cross-tenant, and customer-less rows', async () => {
+      const { scopedService } = createStatefulNotificationHarness();
+      const res = await scopedService.findAll(agent1, { page: 1, limit: 20 });
+      expect(res.total).toBe(1);
+      expect(res.data.map((n: any) => n.id)).toEqual(['notif_assigned_1']);
+
+      const emptyRes = await scopedService.findAll(unassignedAgent, { page: 1, limit: 20 });
+      expect(emptyRes.total).toBe(0);
+      expect(emptyRes.data).toEqual([]);
+    });
+
+    it('2 & 3. AGENT cannot enumerate unassigned customer notifications via customerId filter, pagination, or findOne', async () => {
+      const { scopedService } = createStatefulNotificationHarness();
+
+      await expect(
+        scopedService.findAll(agent1, { customerId: 'cust_unassigned', page: 1, limit: 10 }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        scopedService.findAll(agent1, { customerId: 'cust_foreign', page: 1, limit: 10 }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Pagination across later pages never surfaces unassigned or system notifications
+      const page2 = await scopedService.findAll(agent1, { page: 2, limit: 1 });
+      expect(page2.total).toBe(1);
+      expect(page2.data).toEqual([]);
+
+      await expect(scopedService.findOne('notif_unassigned_1', agent1)).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      const assignedItem = await scopedService.findOne('notif_assigned_1', agent1);
+      expect(assignedItem.id).toBe('notif_assigned_1');
+    });
+
+    it('4 & 6. Rejects cross-tenant IDs (404) and denies customer-less notifications to AGENT (403)', async () => {
+      const { scopedService } = createStatefulNotificationHarness();
+
+      await expect(scopedService.findOne('notif_other_tenant', agent1)).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(scopedService.findOne('notif_other_tenant', admin1)).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(scopedService.findOne('notif_system_null', agent1)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('5. ADMIN and MANAGER retain full tenant notification visibility including customer-less system notifications', async () => {
+      const { scopedService } = createStatefulNotificationHarness();
+
+      const adminList = await scopedService.findAll(admin1, { page: 1, limit: 20 });
+      expect(adminList.total).toBe(3);
+      expect(adminList.data.map((n: any) => n.id)).toEqual([
+        'notif_assigned_1',
+        'notif_unassigned_1',
+        'notif_system_null',
+      ]);
+
+      const managerList = await scopedService.findAll(manager1, { page: 1, limit: 20 });
+      expect(managerList.total).toBe(3);
+
+      const sysAdmin = await scopedService.findOne('notif_system_null', admin1);
+      const sysMgr = await scopedService.findOne('notif_system_null', manager1);
+      expect(sysAdmin.id).toBe('notif_system_null');
+      expect(sysMgr.id).toBe('notif_system_null');
+    });
+
+    it('7. AGENT notification list supports valid assigned-customer filter and rejects whitespace customerId (400)', async () => {
+      const { scopedService } = createStatefulNotificationHarness();
+
+      const validFiltered = await scopedService.findAll(agent1, {
+        customerId: 'cust_assigned',
+        page: 1,
+        limit: 20,
+      });
+      expect(validFiltered.total).toBe(1);
+      expect(validFiltered.data.map((n: any) => n.id)).toEqual(['notif_assigned_1']);
+
+      const trimmedFiltered = await scopedService.findAll(agent1, {
+        customerId: '  cust_assigned  ',
+        page: 1,
+        limit: 20,
+      });
+      expect(trimmedFiltered.total).toBe(1);
+      expect(trimmedFiltered.data.map((n: any) => n.id)).toEqual(['notif_assigned_1']);
+
+      await expect(
+        scopedService.findAll(agent1, { customerId: '   ', page: 1, limit: 20 }),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 });

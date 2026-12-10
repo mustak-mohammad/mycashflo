@@ -28,7 +28,10 @@ import { Type } from 'class-transformer';
 
 import { validateCompanyContactNumber } from '../integrations/adapters/whatsapp-cloud.adapter.js';
 import { evaluateCustomerConsent } from '../common/consent-policy.js';
-import { isCustomerAssignedToAgent } from '../common/agent-assignment.util.js';
+import {
+  getAgentAssignedCustomerIds,
+  isCustomerAssignedToAgent,
+} from '../common/agent-assignment.util.js';
 import {
   WhatsAppInboundSafetyService,
   type InboundResolutionResult,
@@ -249,16 +252,36 @@ export class NotificationsService {
   }
 
   async findAll(user: AuthUser, query: NotificationQueryDto) {
-    const { tenantId } = user;
+    const { tenantId, role, userId } = user;
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
     const skip = (page - 1) * limit;
 
+    let cleanCustomerId: string | undefined;
+    if (query.customerId !== undefined) {
+      cleanCustomerId = query.customerId.trim();
+      if (!cleanCustomerId) {
+        throw new BadRequestException('Invalid customerId filter');
+      }
+    }
+
+    let customerFilter: Record<string, any> = cleanCustomerId ? { customerId: cleanCustomerId } : {};
+    if (role === 'AGENT') {
+      const allowedCustomerIds = await getAgentAssignedCustomerIds(this.prisma, tenantId, userId);
+      if (cleanCustomerId && !allowedCustomerIds.includes(cleanCustomerId)) {
+        throw new ForbiddenException('Access denied: You are not assigned to this customer');
+      }
+      // Explicitly restricts AGENT queries to assigned customers and excludes customer-less (customerId: null) notifications.
+      customerFilter = cleanCustomerId
+        ? { customerId: cleanCustomerId }
+        : { customerId: { in: allowedCustomerIds } };
+    }
+
     const where: any = {
       tenantId,
+      ...customerFilter,
       ...(query.channel ? { channel: query.channel } : {}),
       ...(query.status ? { status: query.status } : {}),
-      ...(query.customerId ? { customerId: query.customerId } : {}),
     };
 
     const [data, total] = await Promise.all([
@@ -287,6 +310,25 @@ export class NotificationsService {
 
     if (!notif) {
       throw new NotFoundException('Notification not found');
+    }
+
+    if (user.role === 'AGENT') {
+      if (!notif.customerId) {
+        throw new ForbiddenException(
+          'Access denied: AGENT users cannot access notifications without an assigned customer',
+        );
+      }
+      const assigned = await isCustomerAssignedToAgent(
+        this.prisma,
+        user.tenantId,
+        user.userId,
+        notif.customerId,
+      );
+      if (!assigned) {
+        throw new ForbiddenException(
+          'Access denied: You are not assigned to the customer for this notification',
+        );
+      }
     }
 
     return notif;
