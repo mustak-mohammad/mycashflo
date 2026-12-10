@@ -219,12 +219,22 @@ describe('Super Admin Bootstrap & Governance Security Battery', () => {
       }
     });
 
-    it('reliably locates and loads DATABASE_URL from services/api/.env when running from root', () => {
+    it('loads DATABASE_URL from an explicit env fixture without relying on a developer-local .env', () => {
       delete process.env.DATABASE_URL;
-      const result = loadBootstrapEnv();
-      expect(result.loaded).toBe(true);
-      expect(process.env.DATABASE_URL).toBeDefined();
-      expect(process.env.DATABASE_URL).toMatch(/^(postgresql|postgres):\/\//);
+      const fixtureDir = mkdtempSync(join(tmpdir(), 'mycashflo-bootstrap-env-'));
+      const fixturePath = join(fixtureDir, '.env');
+      const fixtureUrl = 'postgresql://ci_user:ci_password@localhost:5432/ci_database';
+
+      try {
+        writeFileSync(fixturePath, \`DATABASE_URL=\${fixtureUrl}\n\`, 'utf8');
+        const result = loadBootstrapEnv(fixturePath);
+
+        expect(result.loaded).toBe(true);
+        expect(result.source).toBe(fixturePath);
+        expect(process.env.DATABASE_URL).toBe(fixtureUrl);
+      } finally {
+        rmSync(fixtureDir, { recursive: true, force: true });
+      }
     });
 
     it('handles missing DATABASE_URL safely without crashing or leaking secrets when not present', () => {
