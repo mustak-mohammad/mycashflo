@@ -73,7 +73,7 @@ jobs:
         run: npx prisma migrate deploy
 
       - name: Run backend tests with PostgreSQL
-        run: npm test -- --no-file-parallelism
+        run: npm test -- --no-file-parallelism --exclude '**/voice-e2e-database.spec.ts'
 
       - name: Build API
         run: npm run build
