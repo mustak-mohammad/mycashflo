@@ -4,6 +4,7 @@ import {
   BadRequestException,
   NotFoundException,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   NotificationChannel,
@@ -161,9 +162,17 @@ export class NotificationOutboxService {
       };
     }
 
-    // 5. Create new Outbox row inside transaction
+    // 5. Create new Outbox row inside transaction with savepoint recovery so a
+    //    PostgreSQL unique violation (23505 -> P2002) does not leave the active
+    //    transaction aborted (25P02) when reading back the winning row.
     const status = initialStatus ?? OutboxJobStatus.PENDING;
     const lastError = suppressionReason ? `SUPPRESSED: ${suppressionReason}` : null;
+    const useSavepoint = typeof tx.$executeRawUnsafe === 'function';
+    const savepointName = `outbox_enqueue_${crypto.randomBytes(6).toString('hex')}`;
+
+    if (useSavepoint) {
+      await tx.$executeRawUnsafe(`SAVEPOINT ${savepointName}`);
+    }
 
     try {
       const newJob = await tx.notificationOutbox.create({
@@ -185,17 +194,31 @@ export class NotificationOutboxService {
         },
       });
 
+      if (useSavepoint) {
+        await tx.$executeRawUnsafe(`RELEASE SAVEPOINT ${savepointName}`);
+      }
+
       return {
         job: newJob,
         isDuplicate: false,
         created: true,
       };
-    } catch (createErr: any) {
-      // Handle concurrent race where another concurrent transaction committed the same key
-      if (
-        createErr?.code === 'P2002' ||
-        createErr?.message?.includes('Unique constraint failed')
-      ) {
+    } catch (createErr: unknown) {
+      // Handle concurrent race where another concurrent transaction committed the same (tenantId, idempotencyKey)
+      if (this.isIdempotencyUniqueConflict(createErr)) {
+        if (useSavepoint) {
+          try {
+            await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+            await tx.$executeRawUnsafe(`RELEASE SAVEPOINT ${savepointName}`);
+          } catch (savepointErr: unknown) {
+            const spMessage =
+              savepointErr instanceof Error ? savepointErr.message : String(savepointErr);
+            this.logger.warn(
+              `Savepoint recovery failed after outbox idempotency conflict: ${spMessage}`,
+            );
+            throw createErr;
+          }
+        }
         const racedJob = await tx.notificationOutbox.findUnique({
           where: { tenantId_idempotencyKey: { tenantId, idempotencyKey } },
         });
@@ -574,6 +597,42 @@ export class NotificationOutboxService {
       job: updatedJob,
       cancelled: true,
     };
+  }
+
+  private isIdempotencyUniqueConflict(err: unknown): boolean {
+    if (!err || typeof err !== 'object') {
+      return false;
+    }
+    const anyErr = err as {
+      code?: unknown;
+      meta?: { target?: unknown };
+      message?: unknown;
+    };
+    if (anyErr.code !== 'P2002') {
+      return false;
+    }
+
+    const target = anyErr.meta?.target;
+    if (Array.isArray(target)) {
+      const cols = target.map((entry) => String(entry).toLowerCase());
+      return cols.includes('tenantid') && cols.includes('idempotencykey');
+    }
+    if (typeof target === 'string') {
+      const lowerTarget = target.toLowerCase();
+      return (
+        (lowerTarget.includes('tenantid') && lowerTarget.includes('idempotencykey')) ||
+        lowerTarget.includes('notificationoutbox_tenantid_idempotencykey_key')
+      );
+    }
+    if (typeof anyErr.message === 'string') {
+      const lowerMessage = anyErr.message.toLowerCase();
+      return (
+        (lowerMessage.includes('tenantid') && lowerMessage.includes('idempotencykey')) ||
+        lowerMessage.includes('notificationoutbox_tenantid_idempotencykey_key')
+      );
+    }
+
+    return false;
   }
 
   private assertTransactionClient(tx: any): void {

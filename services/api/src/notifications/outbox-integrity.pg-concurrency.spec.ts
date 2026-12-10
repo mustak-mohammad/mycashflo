@@ -508,5 +508,185 @@ describe.runIf(Boolean(testDbUrl))(
       expect(await checkStatus(`job_disp_${suffix}`)).toBe('DISPATCHING');
       expect(await checkStatus(`job_uncert_${suffix}`)).toBe('UNCERTAIN');
     });
+
+    it('NotificationOutboxService: Deterministic P2002 inside active PostgreSQL transaction recovers via SAVEPOINT without 25P02 and preserves prior writes', async () => {
+      const outboxService = new NotificationOutboxService(prisma as any);
+      const forcedKey = `forced_p2002_race_${Date.now()}`;
+      const priorPayId = `pay_prior_${Date.now()}`;
+
+      let resolveTx1Inserted!: () => void;
+      const tx1Inserted = new Promise<void>((r) => {
+        resolveTx1Inserted = r;
+      });
+      let resolveReleaseTx1!: () => void;
+      const releaseTx1 = new Promise<void>((r) => {
+        resolveReleaseTx1 = r;
+      });
+
+      const p1 = new PrismaClient({ datasources: { db: { url: testDbUrl } } });
+      const p2 = new PrismaClient({ datasources: { db: { url: testDbUrl } } });
+
+      try {
+        const tx1Promise = p1.$transaction(async (tx1) => {
+          const res = await outboxService.enqueueReminderTx(tx1, {
+            tenantId: tenantAlpha,
+            customerId: customerA1,
+            invoiceId: invoiceA1,
+            channel: NotificationChannel.EMAIL,
+            template: 'forced_race_tpl',
+            stage: ReminderStage.DUE_SOON,
+            idempotencyKey: forcedKey,
+            validateConsent: false,
+          });
+          resolveTx1Inserted();
+          await releaseTx1;
+          return res;
+        });
+
+        await tx1Inserted;
+
+        const tx2Promise = p2.$transaction(async (tx2) => {
+          // Prior write in tx2 that MUST be preserved across SAVEPOINT recovery
+          await tx2.$executeRawUnsafe(
+            `INSERT INTO "Payment" (id, ref, "tenantId", "customerId", "invoiceId", amount, currency, status, method, "paidAt", "createdAt", "updatedAt")
+             VALUES ('${priorPayId}', 'REF-${priorPayId}', '${tenantAlpha}', '${customerA1}', '${invoiceA1}', 500, 'INR', 'COMPLETED', 'BANK_TRANSFER', NOW(), NOW(), NOW());`,
+          );
+
+          const res = await outboxService.enqueueReminderTx(tx2, {
+            tenantId: tenantAlpha,
+            customerId: customerA1,
+            invoiceId: invoiceA1,
+            channel: NotificationChannel.EMAIL,
+            template: 'forced_race_tpl',
+            stage: ReminderStage.DUE_SOON,
+            idempotencyKey: forcedKey,
+            validateConsent: false,
+          });
+
+          // Subsequent query in tx2 MUST succeed (transaction is NOT aborted with 25P02)
+          const postRecovery = await tx2.payment.findUnique({ where: { id: priorPayId } });
+          return { res, preservedPriorWrite: Boolean(postRecovery) };
+        });
+
+        // Wait until tx2 is actively blocked on tx1's transaction lock inside PostgreSQL
+        let observedLockWaiter = false;
+        for (let attempt = 0; attempt < 50; attempt++) {
+          const waiters = (await prisma.$queryRawUnsafe(
+            `SELECT count(*)::int AS cnt FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'transactionid';`,
+          )) as Array<{ cnt: number }>;
+          if ((waiters[0]?.cnt ?? 0) > 0) {
+            observedLockWaiter = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        if (!observedLockWaiter) {
+          resolveReleaseTx1();
+          await Promise.allSettled([tx1Promise, tx2Promise]);
+          throw new Error(
+            'Expected PostgreSQL transactionid lock waiter in pg_stat_activity before releasing tx1, but none was observed within 50 attempts',
+          );
+        }
+
+        resolveReleaseTx1();
+
+        const [winner, loser] = await Promise.all([tx1Promise, tx2Promise]);
+        expect(winner.created).toBe(true);
+        expect(winner.isDuplicate).toBe(false);
+        expect(loser.res.created).toBe(false);
+        expect(loser.res.isDuplicate).toBe(true);
+        expect(loser.res.job.id).toBe(winner.job.id);
+        expect(loser.preservedPriorWrite).toBe(true);
+      } finally {
+        await p1.$disconnect();
+        await p2.$disconnect();
+      }
+    });
+
+    it('NotificationOutboxService: Enforces tenant isolation for identical idempotencyKey and propagates unrelated DB errors', async () => {
+      const outboxService = new NotificationOutboxService(prisma as any);
+      const sharedCrossTenantKey = `cross_tenant_key_${Date.now()}`;
+
+      // Seed customer and invoice in tenantBeta
+      const suffixB = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const customerB1 = `cust_b1_${suffixB}`;
+      const invoiceB1 = `inv_b1_${suffixB}`;
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "Customer" (id, "tenantId", name, email, phone, "outstandingBalance", currency, "createdAt", "updatedAt")
+         VALUES ('${customerB1}', '${tenantBeta}', 'Beta Customer ${suffixB}', 'cb_${suffixB}@test.local', '+919876543299', 2000, 'INR', NOW(), NOW());`,
+      );
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "Invoice" (id, "tenantId", "customerId", number, amount, outstanding, currency, status, "issueDate", "dueDate", "createdAt", "updatedAt")
+         VALUES ('${invoiceB1}', '${tenantBeta}', '${customerB1}', 'INV-B1-${suffixB}', 2000, 2000, 'INR', 'OPEN', NOW(), NOW() + INTERVAL '5 days', NOW(), NOW());`,
+      );
+
+      const alphaRes = await prisma.$transaction((tx) =>
+        outboxService.enqueueReminderTx(tx, {
+          tenantId: tenantAlpha,
+          customerId: customerA1,
+          invoiceId: invoiceA1,
+          channel: NotificationChannel.EMAIL,
+          template: 'tpl_a',
+          stage: ReminderStage.DUE_SOON,
+          idempotencyKey: sharedCrossTenantKey,
+          validateConsent: false,
+        }),
+      );
+
+      const betaRes = await prisma.$transaction((tx) =>
+        outboxService.enqueueReminderTx(tx, {
+          tenantId: tenantBeta,
+          customerId: customerB1,
+          invoiceId: invoiceB1,
+          channel: NotificationChannel.EMAIL,
+          template: 'tpl_b',
+          stage: ReminderStage.DUE_SOON,
+          idempotencyKey: sharedCrossTenantKey,
+          validateConsent: false,
+        }),
+      );
+
+      expect(alphaRes.created).toBe(true);
+      expect(betaRes.created).toBe(true);
+      expect(alphaRes.job.id).not.toBe(betaRes.job.id);
+
+      // Re-enqueuing same key for tenantAlpha after completion returns existing COMPLETED job without mutation
+      await prisma.$executeRawUnsafe(
+        `UPDATE "NotificationOutbox" SET status = 'COMPLETED' WHERE id = '${alphaRes.job.id}';`,
+      );
+      const replayRes = await prisma.$transaction((tx) =>
+        outboxService.enqueueReminderTx(tx, {
+          tenantId: tenantAlpha,
+          customerId: customerA1,
+          invoiceId: invoiceA1,
+          channel: NotificationChannel.EMAIL,
+          template: 'tpl_a',
+          stage: ReminderStage.DUE_SOON,
+          idempotencyKey: sharedCrossTenantKey,
+          validateConsent: false,
+        }),
+      );
+      expect(replayRes.created).toBe(false);
+      expect(replayRes.isDuplicate).toBe(true);
+      expect(replayRes.job.id).toBe(alphaRes.job.id);
+      expect(replayRes.job.status).toBe('COMPLETED');
+
+      // Unrelated DB error during create() must propagate rather than being hidden as duplicate
+      await expect(
+        prisma.$transaction((tx) =>
+          outboxService.enqueueReminderTx(tx, {
+            tenantId: tenantAlpha,
+            customerId: customerA1,
+            invoiceId: invoiceA1,
+            channel: 'INVALID_POSTGRES_ENUM' as any,
+            template: 'tpl_bad',
+            stage: ReminderStage.DUE_SOON,
+            idempotencyKey: `bad_enum_${Date.now()}`,
+            validateConsent: false,
+          }),
+        ),
+      ).rejects.toThrow();
+    });
   },
 );

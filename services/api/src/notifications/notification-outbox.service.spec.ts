@@ -297,6 +297,183 @@ describe('NotificationOutboxService (Unit & Transactional Logic)', () => {
       expect(res.isDuplicate).toBe(true);
       expect(res.job.id).toBe('job_raced');
     });
+
+    it('manages SAVEPOINT rollback and release when raw SQL is available on tx during P2002 race', async () => {
+      const txWithRaw = {
+        ...mockTx,
+        $executeRawUnsafe: vi.fn().mockResolvedValue(0),
+      };
+      mockTx.customer.findFirst.mockResolvedValue({ id: customerId, status: 'ACTIVE' });
+      mockTx.invoice.findFirst.mockResolvedValue({ id: invoiceId, customerId });
+      mockTx.notificationOutbox.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'job_raced_sp',
+          tenantId,
+          idempotencyKey: 'key_sp_race',
+          status: OutboxJobStatus.PENDING,
+        });
+      mockTx.notificationOutbox.create.mockRejectedValue({
+        code: 'P2002',
+        meta: { modelName: 'NotificationOutbox', target: ['tenantId', 'idempotencyKey'] },
+        message: 'Unique constraint failed on the fields: (`tenantId`,`idempotencyKey`)',
+      });
+
+      const res = await service.enqueueJobTx(txWithRaw, {
+        tenantId,
+        customerId,
+        invoiceId,
+        jobType: OutboxJobType.REMINDER,
+        stage: ReminderStage.DUE_SOON,
+        channel: NotificationChannel.EMAIL,
+        template: 't1',
+        idempotencyKey: 'key_sp_race',
+      });
+
+      expect(res.created).toBe(false);
+      expect(res.isDuplicate).toBe(true);
+      expect(res.job.id).toBe('job_raced_sp');
+      const sqlCalls = txWithRaw.$executeRawUnsafe.mock.calls.map((c: any[]) => String(c[0]));
+      expect(sqlCalls).toHaveLength(3);
+      expect(sqlCalls[0]).toMatch(/^SAVEPOINT outbox_enqueue_/);
+      expect(sqlCalls[1]).toMatch(/^ROLLBACK TO SAVEPOINT outbox_enqueue_/);
+      expect(sqlCalls[2]).toMatch(/^RELEASE SAVEPOINT outbox_enqueue_/);
+    });
+
+    it('rethrows unrelated P2002 (e.g. notificationId) and unrelated database errors without hiding them', async () => {
+      const txWithRaw = {
+        ...mockTx,
+        $executeRawUnsafe: vi.fn().mockResolvedValue(0),
+      };
+      mockTx.customer.findFirst.mockResolvedValue({ id: customerId, status: 'ACTIVE' });
+      mockTx.invoice.findFirst.mockResolvedValue({ id: invoiceId, customerId });
+      mockTx.notificationOutbox.findUnique.mockResolvedValue(null);
+
+      // Unrelated unique index collision (notificationId, not tenantId+idempotencyKey)
+      mockTx.notificationOutbox.create.mockRejectedValueOnce({
+        code: 'P2002',
+        meta: { modelName: 'NotificationOutbox', target: ['notificationId'] },
+        message: 'Unique constraint failed on the fields: (`notificationId`)',
+      });
+
+      await expect(
+        service.enqueueJobTx(txWithRaw, {
+          tenantId,
+          customerId,
+          invoiceId,
+          jobType: OutboxJobType.REMINDER,
+          stage: ReminderStage.DUE_SOON,
+          channel: NotificationChannel.EMAIL,
+          template: 't1',
+          idempotencyKey: 'key_unrelated_p2002',
+        }),
+      ).rejects.toMatchObject({ code: 'P2002' });
+
+      // Ensure findUnique was only called once (initial check) and no ROLLBACK TO SAVEPOINT occurred
+      expect(mockTx.notificationOutbox.findUnique).toHaveBeenCalledTimes(1);
+      expect(txWithRaw.$executeRawUnsafe).toHaveBeenCalledTimes(1);
+
+      // Generic database / FK error also propagates directly
+      mockTx.notificationOutbox.create.mockRejectedValueOnce({
+        code: 'P2003',
+        message: 'Foreign key constraint failed',
+      });
+      await expect(
+        service.enqueueJobTx(txWithRaw, {
+          tenantId,
+          customerId,
+          invoiceId,
+          jobType: OutboxJobType.REMINDER,
+          stage: ReminderStage.DUE_SOON,
+          channel: NotificationChannel.EMAIL,
+          template: 't1',
+          idempotencyKey: 'key_fk_err',
+        }),
+      ).rejects.toMatchObject({ code: 'P2003' });
+    });
+
+    it('preserves and rethrows original createErr when ROLLBACK TO SAVEPOINT fails during P2002 recovery', async () => {
+      const txWithRaw = {
+        ...mockTx,
+        $executeRawUnsafe: vi.fn(async (sql: string) => {
+          if (sql.startsWith('ROLLBACK TO SAVEPOINT')) {
+            throw new Error('Savepoint rollback connection lost');
+          }
+          return 0;
+        }),
+      };
+      mockTx.customer.findFirst.mockResolvedValue({ id: customerId, status: 'ACTIVE' });
+      mockTx.invoice.findFirst.mockResolvedValue({ id: invoiceId, customerId });
+      mockTx.notificationOutbox.findUnique.mockResolvedValueOnce(null);
+
+      const originalCreateErr = {
+        code: 'P2002',
+        meta: { modelName: 'NotificationOutbox', target: ['tenantId', 'idempotencyKey'] },
+        message: 'Unique constraint failed on the fields: (`tenantId`,`idempotencyKey`)',
+      };
+      mockTx.notificationOutbox.create.mockRejectedValueOnce(originalCreateErr);
+
+      await expect(
+        service.enqueueJobTx(txWithRaw, {
+          tenantId,
+          customerId,
+          invoiceId,
+          jobType: OutboxJobType.REMINDER,
+          stage: ReminderStage.DUE_SOON,
+          channel: NotificationChannel.EMAIL,
+          template: 't1',
+          idempotencyKey: 'key_sp_rollback_fail',
+        }),
+      ).rejects.toBe(originalCreateErr);
+
+      const sqlCalls = txWithRaw.$executeRawUnsafe.mock.calls.map((c: any[]) => String(c[0]));
+      expect(sqlCalls).toHaveLength(2);
+      expect(sqlCalls[0]).toMatch(/^SAVEPOINT outbox_enqueue_/);
+      expect(sqlCalls[1]).toMatch(/^ROLLBACK TO SAVEPOINT outbox_enqueue_/);
+      expect(mockTx.notificationOutbox.findUnique).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves and rethrows original createErr when RELEASE SAVEPOINT fails during P2002 recovery', async () => {
+      const txWithRaw = {
+        ...mockTx,
+        $executeRawUnsafe: vi.fn(async (sql: string) => {
+          if (sql.startsWith('RELEASE SAVEPOINT')) {
+            throw new Error('Savepoint release timeout');
+          }
+          return 0;
+        }),
+      };
+      mockTx.customer.findFirst.mockResolvedValue({ id: customerId, status: 'ACTIVE' });
+      mockTx.invoice.findFirst.mockResolvedValue({ id: invoiceId, customerId });
+      mockTx.notificationOutbox.findUnique.mockResolvedValueOnce(null);
+
+      const originalCreateErr = {
+        code: 'P2002',
+        meta: { modelName: 'NotificationOutbox', target: ['tenantId', 'idempotencyKey'] },
+        message: 'Unique constraint failed on the fields: (`tenantId`,`idempotencyKey`)',
+      };
+      mockTx.notificationOutbox.create.mockRejectedValueOnce(originalCreateErr);
+
+      await expect(
+        service.enqueueJobTx(txWithRaw, {
+          tenantId,
+          customerId,
+          invoiceId,
+          jobType: OutboxJobType.REMINDER,
+          stage: ReminderStage.DUE_SOON,
+          channel: NotificationChannel.EMAIL,
+          template: 't1',
+          idempotencyKey: 'key_sp_release_fail',
+        }),
+      ).rejects.toBe(originalCreateErr);
+
+      const sqlCalls = txWithRaw.$executeRawUnsafe.mock.calls.map((c: any[]) => String(c[0]));
+      expect(sqlCalls).toHaveLength(3);
+      expect(sqlCalls[0]).toMatch(/^SAVEPOINT outbox_enqueue_/);
+      expect(sqlCalls[1]).toMatch(/^ROLLBACK TO SAVEPOINT outbox_enqueue_/);
+      expect(sqlCalls[2]).toMatch(/^RELEASE SAVEPOINT outbox_enqueue_/);
+      expect(mockTx.notificationOutbox.findUnique).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Reminder Enqueue & Channel-Specific Consent Evaluation', () => {

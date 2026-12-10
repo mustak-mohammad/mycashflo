@@ -94,6 +94,10 @@ describe('Consistent Password Policy Enforcement (DTOs & UsersService)', () => {
           update: vi.fn(),
           count: vi.fn().mockResolvedValue(2),
         },
+        refreshToken: {
+          updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+        },
+        $transaction: vi.fn(async (cb: (tx: any) => Promise<any>) => cb(mockPrisma)),
       };
       mockAuditLogs = { log: vi.fn().mockResolvedValue(undefined) };
       service = new UsersService(mockPrisma, mockAuditLogs);

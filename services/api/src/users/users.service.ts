@@ -11,6 +11,7 @@ import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { AuthEmailService } from '../auth/auth-email.service.js';
+import { AuthService } from '../auth/auth.service.js';
 import type { AuthUser } from '../auth/current-user.decorator.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import { UpdateUserDto } from './dto/update-user.dto.js';
@@ -27,6 +28,7 @@ export class UsersService {
     private readonly prisma: PrismaService,
     private readonly auditLogs: AuditLogsService,
     @Optional() private readonly authEmail?: AuthEmailService,
+    @Optional() private readonly authService?: AuthService,
   ) {}
 
   async findAll(user: AuthUser) {
@@ -125,18 +127,50 @@ export class UsersService {
       data.passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data,
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        isActive: true,
-        updatedAt: true,
-      },
-    });
+    const revokesSessions = dto.password !== undefined || dto.isActive === false;
+    if (revokesSessions) {
+      const existingValidAfterMs = targetUser.tokensValidAfter
+        ? targetUser.tokensValidAfter.getTime()
+        : 0;
+      // +1ms guarantees tokens minted earlier in the same millisecond satisfy iatMs < tokensValidAfter
+      data.tokensValidAfter = new Date(Math.max(Date.now() + 1, existingValidAfterMs + 1));
+    }
+
+    const userSelect = {
+      id: true,
+      email: true,
+      name: true,
+      role: true,
+      isActive: true,
+      updatedAt: true,
+    } as const;
+
+    const updated = revokesSessions
+      ? await this.prisma.$transaction(async (tx) => {
+          const updatedUser = await tx.user.update({
+            where: { id },
+            data,
+            select: userSelect,
+          });
+          await tx.refreshToken.updateMany({
+            where: { userId: id, revoked: false },
+            data: { revoked: true },
+          });
+          return updatedUser;
+        })
+      : await this.prisma.user.update({
+          where: { id },
+          data,
+          select: userSelect,
+        });
+
+    if (revokesSessions) {
+      if (this.authService) {
+        this.authService.revokeUserSessionsInMemory(id);
+      } else {
+        AuthService.revokeAccessTokensForUser(id);
+      }
+    }
 
     await this.auditLogs.log({
       tenantId: user.tenantId,
@@ -145,9 +179,10 @@ export class UsersService {
       entityType: 'User',
       entityId: updated.id,
       metadata: {
-        changes: Object.keys(data).filter((k) => k !== 'passwordHash'),
+        changes: Object.keys(data).filter((k) => k !== 'passwordHash' && k !== 'tokensValidAfter'),
         newRole: updated.role,
         isActive: updated.isActive,
+        sessionRevoked: revokesSessions,
       },
     });
 

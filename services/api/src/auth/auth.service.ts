@@ -156,6 +156,15 @@ export class AuthService {
     }
   }
 
+  /**
+   * Immediately revokes in-memory access tokens and recently-rotated refresh-token grace cache
+   * entries for a user (used after admin password resets or account deactivation).
+   */
+  public revokeUserSessionsInMemory(userId: string): void {
+    AuthService.revokeAccessTokensForUser(userId);
+    this.clearRotatedTokenCacheForUser(userId);
+  }
+
   private isPrismaErrorCode(err: unknown, code: 'P2002' | 'P2025' | 'P2003'): boolean {
     return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === code;
   }
