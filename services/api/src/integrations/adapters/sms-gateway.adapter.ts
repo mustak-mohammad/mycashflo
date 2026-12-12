@@ -265,13 +265,13 @@ export class SmsGatewayAdapter implements MessagingAdapter {
     }
   }
 
-  verifyWebhookSignature(payload: any, signature: string, secret?: string): boolean {
+  verifyWebhookSignature(payload: any, signature: string, secret?: string, callbackUrl?: string): boolean {
     // Twilio signs the exact externally configured callback URL plus sorted form fields.
     const authToken = secret || process.env.TWILIO_AUTH_TOKEN || '';
-    const callbackUrl = process.env.TWILIO_WEBHOOK_URL || process.env.TWILIO_STATUS_CALLBACK_URL || '';
+    const signedUrl = callbackUrl || process.env.TWILIO_WEBHOOK_URL || process.env.TWILIO_STATUS_CALLBACK_URL || '';
     if (!authToken || !callbackUrl || !signature || !payload || typeof payload !== 'object') return false;
     const params = payload as Record<string, string>;
-    const data = Object.keys(params).sort().reduce((value, key) => value + key + String(params[key] ?? ''), callbackUrl);
+    const data = Object.keys(params).sort().reduce((value, key) => value + key + String(params[key] ?? ''), signedUrl);
     const expected = crypto.createHmac('sha1', authToken).update(data, 'utf8').digest('base64');
     const supplied = Buffer.from(signature, 'utf8');
     const calculated = Buffer.from(expected, 'utf8');
