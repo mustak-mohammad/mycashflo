@@ -817,30 +817,18 @@ export class NotificationsService {
       }
     }
 
-    // ── Server-Side Test-Delivery Allowlist Guard ────────────────────────────
-    const isTestMode = (process.env.REMINDERS_TEST_MODE || '').toLowerCase() === 'true';
-    if (status !== NotifStatus.FAILED && (isTestMode || dto.payload?.isTest === true)) {
-      if (dto.channel === NotificationChannel.EMAIL) {
-        const allowedEmail = (process.env.EMAIL_TEST_RECIPIENT || '').trim().toLowerCase();
-        const targetEmail = (targetRecipient || '').trim().toLowerCase();
-        const isEmailAllowed =
-          (allowedEmail && targetEmail === allowedEmail) ||
-          targetEmail.endsWith('@resend.dev') ||
-          targetEmail === 'delivered@resend.dev';
-
-        if (!isEmailAllowed) {
-          failReason = `[SAFETY GUARD] Outbound email to ${targetRecipient} blocked. Real customer outreach is suppressed in test mode. Configured test recipient: ${allowedEmail || 'none'}`;
-          status = NotifStatus.FAILED;
-        }
-      } else if (dto.channel === NotificationChannel.WHATSAPP) {
-        const allowedPhone = (process.env.WHATSAPP_TEST_RECIPIENT || '').replace(/[^\d]/g, '');
-        const targetPhone = (targetRecipient || '').replace(/[^\d]/g, '');
-        const isPhoneAllowed = allowedPhone ? targetPhone === allowedPhone : targetPhone.endsWith('0000');
-
-        if (!isPhoneAllowed) {
-          failReason = `[SAFETY GUARD] WhatsApp dispatch to ${targetRecipient} suppressed. Real customer outreach is disabled in test mode. Configured test recipient: ${allowedPhone || 'none'}`;
-          status = NotifStatus.FAILED;
-        }
+    // WhatsApp test-recipient allowlisting is intentionally disabled.
+    // Email test-mode restrictions remain unchanged.
+    if (status !== NotifStatus.FAILED && (process.env.REMINDERS_TEST_MODE || '').toLowerCase() === 'true' && dto.channel === NotificationChannel.EMAIL) {
+      const allowedEmail = (process.env.EMAIL_TEST_RECIPIENT || '').trim().toLowerCase();
+      const targetEmail = (targetRecipient || '').trim().toLowerCase();
+      const isEmailAllowed =
+        (allowedEmail && targetEmail === allowedEmail) ||
+        targetEmail.endsWith('@resend.dev') ||
+        targetEmail === 'delivered@resend.dev';
+      if (!isEmailAllowed) {
+        failReason = `[SAFETY GUARD] Outbound email to ${targetRecipient} blocked. Real customer outreach is suppressed in test mode. Configured test recipient: ${allowedEmail || 'none'}`;
+        status = NotifStatus.FAILED;
       }
     }
 

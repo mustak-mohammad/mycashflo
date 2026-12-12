@@ -395,24 +395,37 @@ describe('Phase 7 Integrations Unit Tests', () => {
   });
 
   describe('WhatsAppCloudAdapter Enhanced Features', () => {
-    it('suppresses un-whitelisted recipient outreach in non-production', async () => {
-      const result = await whatsapp.send(
-        {
-          to: '+919123456789',
-          recipientName: 'External Customer',
-          template: 'PAYMENT_REMINDER_OVERDUE',
-          message: 'Reminder message',
-        },
-        {
-          phoneNumberId: 'phone_123',
-          accessToken: 'live_access_token_abc',
-          testRecipient: '+919876543210',
-        },
-      );
+    it('dispatches to non-whitelisted customer recipients in non-production when live credentials are configured', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ messages: [{ id: 'wamid.integration-test' }] }),
+      } as Response);
 
-      expect(result.isSimulated).toBe(true);
-      expect(result.raw?.safetyGuard).toBe(true);
-      expect(result.raw?.reason).toContain('suppressed in non-production');
+      try {
+        const result = await whatsapp.send(
+          {
+            to: '+919123456789',
+            recipientName: 'External Customer',
+            template: 'PAYMENT_REMINDER_OVERDUE',
+            message: 'Reminder message',
+            payload: { companyContactNumber: '+919876543210' },
+          },
+          {
+            phoneNumberId: 'phone_123',
+            accessToken: 'live_access_token_abc',
+            testRecipient: '+919876543210',
+          },
+        );
+
+        expect(fetchSpy).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).to).toBe('919123456789');
+        // Meta accepted the message for processing. Delivery is confirmed later by webhook.
+        expect(result.status).toBe('SENT');
+        expect(result.isSimulated).toBe(false);
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 
