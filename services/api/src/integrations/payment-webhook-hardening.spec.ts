@@ -55,6 +55,22 @@ describe('Payment Webhook Hardening Specifications', () => {
       expect(simResult.isValid).toBe(false);
     });
 
+    it('should reject production webhook verification when exact raw body is missing', async () => {
+      process.env.NODE_ENV = 'production';
+      const secret = 'rzp_whsec_raw_body_required';
+      process.env.RAZORPAY_WEBHOOK_SECRET = secret;
+      const payload = { event: 'payment_link.paid', invoiceNumber: 'INV-RAW-001' };
+      const signature = crypto
+        .createHmac('sha256', secret)
+        .update(JSON.stringify(payload))
+        .digest('hex');
+
+      const result = await razorpay.verifyWebhook(payload, signature, secret);
+
+      expect(result.isValid).toBe(false);
+      expect(result.status).toBe('FAILED');
+    });
+
     it('should reject invalid signatures with secret configured', async () => {
       const secret = 'rzp_whsec_test_secret_123';
       const payload = { event: 'payment_link.paid', invoiceNumber: 'INV-101' };
@@ -824,6 +840,27 @@ describe('Payment Webhook Hardening Specifications', () => {
       const failRes = await razorpay.verifyWebhook(failEvt.body, failEvt.sig, secret, failEvt.raw);
       expect(failRes.status).toBe('REFUND_FAILED');
       expect(failRes.providerRefundId).toBe('rfnd_Fl1');
+
+      const missingCurrencyEvt = signEvt({
+        event: 'refund.created',
+        payload: {
+          refund: {
+            entity: {
+              id: 'rfnd_NoCurrency1',
+              payment_id: 'pay_Orig1',
+              amount: 100000,
+              status: 'pending',
+            },
+          },
+        },
+      });
+      const missingCurrencyRes = await razorpay.verifyWebhook(
+        missingCurrencyEvt.body,
+        missingCurrencyEvt.sig,
+        secret,
+        missingCurrencyEvt.raw,
+      );
+      expect(missingCurrencyRes.currency).toBe('');
     });
 
     it('should surface HTTP non-2xx and network failures cleanly and support fetchOrderByReceipt & fetchPaymentRefunds', async () => {

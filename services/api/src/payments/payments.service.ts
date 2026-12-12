@@ -1194,6 +1194,32 @@ export class PaymentsService {
     };
   }
 
+  private assertRefundAssociation(
+    existingRefund: any,
+    expected: {
+      tenantId: string;
+      paymentId: string;
+      invoiceId: string;
+      providerPaymentId: string;
+      provider: string;
+    },
+  ): void {
+    if (!existingRefund) return;
+
+    const associationMatches =
+      existingRefund.tenantId === expected.tenantId &&
+      existingRefund.paymentId === expected.paymentId &&
+      existingRefund.invoiceId === expected.invoiceId &&
+      existingRefund.providerPaymentId === expected.providerPaymentId &&
+      String(existingRefund.provider || '').toUpperCase() === expected.provider.toUpperCase();
+
+    if (!associationMatches) {
+      throw new BadRequestException(
+        'Refund ID is already associated with a different payment',
+      );
+    }
+  }
+
   private async applyConfirmedRefundTx(
     tx: any,
     params: {
@@ -1235,7 +1261,14 @@ export class PaymentsService {
     );
 
     const existingRefund = await tx.paymentRefund.findFirst({
-      where: { providerRefundId, tenantId },
+      where: { providerRefundId },
+    });
+    this.assertRefundAssociation(existingRefund, {
+      tenantId,
+      paymentId: payment.id,
+      invoiceId: invoice.id,
+      providerPaymentId,
+      provider,
     });
 
     if (existingRefund?.status === RefundStatus.PROCESSED) {
@@ -2722,6 +2755,25 @@ export class PaymentsService {
         });
         const auditActorId = systemUser?.id || invoice.tenant?.id || tenantId;
 
+        // Razorpay supplies the settled/refunded amount in minor units. Never infer a
+        // financial amount from the current invoice balance or full payment amount.
+        // Missing amounts must be reconciled from the provider, not guessed locally.
+        if (
+          normalizedProvider === 'RAZORPAY' &&
+          (verificationResult.status === 'COMPLETED' ||
+            verificationResult.status === 'REFUND_PENDING' ||
+            verificationResult.status === 'REFUND_PROCESSED' ||
+            verificationResult.status === 'REFUND_FAILED') &&
+          (verificationResult.amount === undefined ||
+            verificationResult.amount === null ||
+            !Number.isFinite(Number(verificationResult.amount)) ||
+            Number(verificationResult.amount) <= 0)
+        ) {
+          throw new BadRequestException(
+            'Razorpay webhook is missing a valid payment or refund amount',
+          );
+        }
+
         // 5b. Explicit Refund Webhook Handling BEFORE payment idempotency short-circuit (C2)
         if (
           verificationResult.status === 'REFUND_PENDING' ||
@@ -2735,9 +2787,10 @@ export class PaymentsService {
             throw new BadRequestException('Refund webhook is missing provider payment ID');
           }
 
-          const refundCurrency = (verificationResult.currency || invoice.currency || 'INR')
-            .trim()
-            .toUpperCase();
+          const refundCurrency = String(verificationResult.currency || '').trim().toUpperCase();
+          if (!refundCurrency) {
+            throw new BadRequestException('Refund webhook is missing currency');
+          }
           if (refundCurrency !== invoice.currency.toUpperCase()) {
             throw new BadRequestException(
               `Webhook refund currency mismatch: expected ${invoice.currency}, received ${refundCurrency}`,
@@ -2757,11 +2810,24 @@ export class PaymentsService {
             },
           });
 
+          if (!settledPayment) {
+            throw new BadRequestException(
+              `Cannot process refund ${providerRefundId} before payment ${providerPaymentId} settlement is recorded`,
+            );
+          }
+
           if (verificationResult.status === 'REFUND_PENDING') {
             let alreadyProcessed = false;
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
-                where: { providerRefundId, tenantId },
+                where: { providerRefundId },
+              });
+              this.assertRefundAssociation(existingRefund, {
+                tenantId,
+                paymentId: settledPayment.id,
+                invoiceId: invoice.id,
+                providerPaymentId,
+                provider: normalizedProvider,
               });
               if (existingRefund?.status === RefundStatus.PROCESSED) {
                 alreadyProcessed = true;
@@ -2775,7 +2841,7 @@ export class PaymentsService {
                     provider: normalizedProvider,
                     providerRefundId,
                     providerPaymentId,
-                    amount: verificationResult.amount ?? Number(settledPayment.amount),
+                    amount: Number(verificationResult.amount),
                     currency: refundCurrency,
                     status: RefundStatus.PENDING,
                     rawEvent: verificationResult.event,
@@ -2806,7 +2872,14 @@ export class PaymentsService {
             let alreadyProcessed = false;
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
-                where: { providerRefundId, tenantId },
+                where: { providerRefundId },
+              });
+              this.assertRefundAssociation(existingRefund, {
+                tenantId,
+                paymentId: settledPayment.id,
+                invoiceId: invoice.id,
+                providerPaymentId,
+                provider: normalizedProvider,
               });
               if (existingRefund?.status === RefundStatus.PROCESSED) {
                 alreadyProcessed = true;
@@ -2828,7 +2901,7 @@ export class PaymentsService {
                     provider: normalizedProvider,
                     providerRefundId,
                     providerPaymentId,
-                    amount: verificationResult.amount ?? Number(settledPayment.amount),
+                    amount: Number(verificationResult.amount),
                     currency: refundCurrency,
                     status: RefundStatus.FAILED,
                     reason: verificationResult.event,
@@ -2874,16 +2947,7 @@ export class PaymentsService {
           }
 
           // REFUND_PROCESSED: Never restore balances unless the payment settlement has already been recorded!
-          if (!settledPayment) {
-            throw new BadRequestException(
-              `Cannot process refund ${providerRefundId} before payment ${providerPaymentId} settlement is recorded`,
-            );
-          }
-
-          const refundAmount =
-            verificationResult.amount !== undefined && verificationResult.amount !== null
-              ? Number(verificationResult.amount)
-              : Number(settledPayment.amount);
+          const refundAmount = Number(verificationResult.amount);
 
           const refundOutcome = await this.applyConfirmedRefundTx(tx, {
             tenantId,
@@ -3167,10 +3231,7 @@ export class PaymentsService {
           );
         }
 
-        const paidAmount =
-          verificationResult.amount !== undefined && verificationResult.amount !== null
-            ? Number(verificationResult.amount)
-            : Number(invoice.outstanding);
+        const paidAmount = Number(verificationResult.amount);
 
         if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
           throw new BadRequestException('Invalid webhook payment amount');
@@ -3265,9 +3326,16 @@ export class PaymentsService {
           (this.prisma as any).paymentRefund?.findFirst
         ) {
           const concurrentRefund = await (this.prisma as any).paymentRefund.findFirst({
-            where: { providerRefundId, tenantId: anchorPayment.tenantId },
+            where: { providerRefundId },
           });
           if (concurrentRefund) {
+            this.assertRefundAssociation(concurrentRefund, {
+              tenantId: anchorPayment.tenantId,
+              paymentId: anchorPayment.id,
+              invoiceId: anchorPayment.invoiceId,
+              providerPaymentId: providerPaymentId || '',
+              provider: normalizedProvider,
+            });
             return {
               received: true,
               processed: true,

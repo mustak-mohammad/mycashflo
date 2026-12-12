@@ -2208,6 +2208,31 @@ describe('PaymentsService - Razorpay Security Hardening, Replay & Reconciliation
       );
       expect(invoices[0].outstanding).toBe(0);
 
+      // A refund event without its own currency must not inherit the invoice currency.
+      const missingCurrencyBody = {
+        event: 'refund.failed',
+        payload: {
+          refund: {
+            entity: {
+              id: 'rfnd_NoCurrencySvc1',
+              payment_id: 'pay_Ooo1',
+              amount: 500000,
+              status: 'failed',
+            },
+          },
+        },
+      };
+      const sMissingCurrency = signRazorpay(missingCurrencyBody, TENANT_WEBHOOK_SECRET);
+      await expect(
+        service.handleWebhook(
+          'razorpay',
+          missingCurrencyBody,
+          { 'x-razorpay-signature': sMissingCurrency.signature, 'x-razorpay-event-id': 'evt_rf_no_currency' },
+          sMissingCurrency.raw,
+        ),
+      ).rejects.toThrow('Refund webhook is missing currency');
+      expect(invoices[0].outstanding).toBe(0);
+
       // Failed refund -> zero balance restoration, never marks payment REFUNDED
       const failRfndBody = {
         event: 'refund.failed',
@@ -2278,6 +2303,46 @@ describe('PaymentsService - Razorpay Security Hardening, Replay & Reconciliation
       );
       expect(staleRes.idempotent).toBe(true);
       expect(staleRes.status).toBe('REFUND_PROCESSED');
+      expect(invoices[0].outstanding).toBe(7000);
+
+      // A provider refund ID already tied to pay_Ooo1 cannot be replayed against pay_Ooo2.
+      payments.push({
+        id: 'pay_Ooo2',
+        ref: 'PAY-WH-pay_Ooo2',
+        tenantId: 'tenant_01',
+        customerId: 'cust_01',
+        invoiceId: 'inv_01',
+        amount: 10000,
+        currency: 'INR',
+        method: PaymentMethod.PAYMENT_LINK,
+        status: PaymentStatus.COMPLETED,
+        providerRef: 'pay_Ooo2',
+        notes: '[tx:pay_Ooo2]',
+        createdAt: new Date(),
+      });
+      const reusedRefundIdBody = {
+        event: 'refund.processed',
+        payload: {
+          refund: {
+            entity: {
+              id: 'rfnd_C1',
+              payment_id: 'pay_Ooo2',
+              amount: 100000,
+              currency: 'INR',
+              status: 'processed',
+            },
+          },
+        },
+      };
+      const sReusedRefundId = signRazorpay(reusedRefundIdBody, TENANT_WEBHOOK_SECRET);
+      await expect(
+        service.handleWebhook(
+          'razorpay',
+          reusedRefundIdBody,
+          { 'x-razorpay-signature': sReusedRefundId.signature, 'x-razorpay-event-id': 'evt_rf_reused_id' },
+          sReusedRefundId.raw,
+        ),
+      ).rejects.toThrow('Refund ID is already associated with a different payment');
       expect(invoices[0].outstanding).toBe(7000);
     });
 

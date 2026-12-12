@@ -539,9 +539,14 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
       };
     }
 
-    // In production, or whenever no valid secret is configured outside explicit simulation, fail closed
-    if (isProd && !hasValidSecret) {
-      this.logger.warn('Razorpay webhook secret is missing or placeholder in production environment');
+    // Production signatures must use the exact bytes received over HTTP.
+    // Re-serializing parsed JSON is not equivalent and can create signature ambiguity.
+    if (isProd && (!hasValidSecret || rawBody === undefined || rawBody === null)) {
+      this.logger.warn(
+        !hasValidSecret
+          ? 'Razorpay webhook secret is missing or placeholder in production environment'
+          : 'Razorpay webhook raw body is missing in production environment',
+      );
       return {
         isValid: false,
         event: 'unknown',
@@ -551,7 +556,7 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
 
     let isValid = false;
     const bodyToVerify =
-      rawBody !== undefined
+      rawBody !== undefined && rawBody !== null
         ? Buffer.isBuffer(rawBody)
           ? rawBody.toString('utf8')
           : String(rawBody)
@@ -606,16 +611,16 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
     const isRefundEvent = typeof event === 'string' && event.startsWith('refund.');
 
     const amount = isRefundEvent
-      ? refundEntity.amount !== undefined
+      ? refundEntity.amount !== undefined && refundEntity.amount !== null
         ? Number(refundEntity.amount) / 100
         : undefined
-      : paymentEntity.amount
+      : paymentEntity.amount !== undefined && paymentEntity.amount !== null
         ? Number(paymentEntity.amount) / 100
-        : linkEntity.amount
+        : linkEntity.amount !== undefined && linkEntity.amount !== null
           ? Number(linkEntity.amount) / 100
-          : orderEntity.amount_paid
+          : orderEntity.amount_paid !== undefined && orderEntity.amount_paid !== null
             ? Number(orderEntity.amount_paid) / 100
-            : orderEntity.amount
+            : orderEntity.amount !== undefined && orderEntity.amount !== null
               ? Number(orderEntity.amount) / 100
               : undefined;
 
@@ -664,12 +669,11 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
       paymentLinkId: linkEntity.id || eventData?.paymentLinkId,
       invoiceNumber,
       amount,
-      currency:
-        (isRefundEvent ? refundEntity.currency : undefined) ||
-        paymentEntity.currency ||
-        linkEntity.currency ||
-        orderEntity.currency ||
-        'INR',
+      currency: isRefundEvent
+        ? String(refundEntity.currency || '').trim().toUpperCase()
+        : String(paymentEntity.currency || linkEntity.currency || orderEntity.currency || '')
+            .trim()
+            .toUpperCase(),
       status,
       metadata:
         eventData?.notes ||
