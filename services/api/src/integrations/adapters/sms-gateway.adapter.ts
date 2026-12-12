@@ -16,6 +16,7 @@ export interface SmsGatewayConfig {
   templateId?: string; // DLT Content Template ID
   deliveryEnabled?: boolean | string;
   testRecipient?: string;
+  statusCallbackUrl?: string;
 }
 
 @Injectable()
@@ -182,6 +183,8 @@ export class SmsGatewayAdapter implements MessagingAdapter {
 
       const auth = Buffer.from(`${config.accountSid}:${config.authToken}`).toString('base64');
       const body = new URLSearchParams({ To: cleanPhone, From: from, Body: input.message });
+      const statusCallbackUrl = config.statusCallbackUrl || process.env.TWILIO_STATUS_CALLBACK_URL;
+      if (statusCallbackUrl) body.set('StatusCallback', statusCallbackUrl);
       const response = await fetch(
         `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(config.accountSid)}/Messages.json`,
         {
@@ -263,28 +266,16 @@ export class SmsGatewayAdapter implements MessagingAdapter {
   }
 
   verifyWebhookSignature(payload: any, signature: string, secret?: string): boolean {
-    const isProd = process.env.NODE_ENV === 'production';
-    if (!signature) return false;
-
-    const isSimSig = signature === 'mock_sms_valid_signature' || signature.startsWith('sim_');
-    if (isProd && isSimSig) {
-      return false;
-    }
-
-    const webhookSecret =
-      secret || process.env.SMS_WEBHOOK_SECRET || (isProd ? '' : 'sms_webhook_secret_demo');
-    if (!webhookSecret) {
-      return false;
-    }
-
-    const rawBody = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-
-    try {
-      return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
-    } catch {
-      return !isProd && isSimSig;
-    }
+    // Twilio signs the exact externally configured callback URL plus sorted form fields.
+    const authToken = secret || process.env.TWILIO_AUTH_TOKEN || '';
+    const callbackUrl = process.env.TWILIO_WEBHOOK_URL || process.env.TWILIO_STATUS_CALLBACK_URL || '';
+    if (!authToken || !callbackUrl || !signature || !payload || typeof payload !== 'object') return false;
+    const params = payload as Record<string, string>;
+    const data = Object.keys(params).sort().reduce((value, key) => value + key + String(params[key] ?? ''), callbackUrl);
+    const expected = crypto.createHmac('sha1', authToken).update(data, 'utf8').digest('base64');
+    const supplied = Buffer.from(signature, 'utf8');
+    const calculated = Buffer.from(expected, 'utf8');
+    return supplied.length === calculated.length && crypto.timingSafeEqual(supplied, calculated);
   }
 
   parseWebhook(payload: any): WebhookStatusEvent[] {
