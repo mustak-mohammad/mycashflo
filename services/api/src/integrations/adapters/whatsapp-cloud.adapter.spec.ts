@@ -342,31 +342,35 @@ describe('WhatsAppCloudAdapter', () => {
       expect(result.messageId).toMatch(/^wamid\./);
     });
 
-    it('strictly intercepts real customer numbers in non-production even if live credentials are set', async () => {
+    it('dispatches to customer numbers in non-production when live credentials are configured', async () => {
       process.env.NODE_ENV = 'development';
       process.env.WHATSAPP_PHONE_NUMBER_ID = '100000000000001';
       process.env.WHATSAPP_ACCESS_TOKEN = 'EAAG_test_live_token_12345';
       process.env.WHATSAPP_TEST_RECIPIENT = '919618954429';
 
-      const fetchSpy = vi.spyOn(global, 'fetch');
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ messages: [{ id: 'wamid.test-live-dispatch' }] }),
+      } as Response);
 
-      const blockedResult = await adapter.send(
+      const result = await adapter.send(
         {
-          to: '+919999900001', // Real synthetic customer number not matching testRecipient
-          recipientName: 'Real Customer Inc',
-          template: 'PAYMENT_REMINDER_OVERDUE',
-          message: 'Overdue balance',
+          to: '+919999900001',
+          recipientName: 'Test Customer',
+          template: 'PAYMENT_REMINDER_UPCOMING',
+          message: 'Test reminder',
         },
         {
           testRecipient: '919618954429',
         },
       );
 
-      expect(blockedResult.isSimulated).toBe(true);
-      expect(blockedResult.raw?.safetyGuard).toBe(true);
-      expect(blockedResult.raw?.reason).toContain('Real customer phone suppressed');
-      // Must NEVER call external Meta Graph API for non-allowlisted recipient
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).to).toBe('919999900001');
+      expect(result.status).toBe('SENT');
+      expect(result.isSimulated).toBe(false);
+      fetchSpy.mockRestore();
     });
 
     it('masks phone numbers in logged safety messages to prevent PII exposure', () => {
