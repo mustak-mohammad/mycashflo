@@ -1194,6 +1194,32 @@ export class PaymentsService {
     };
   }
 
+  private assertRefundAssociation(
+    existingRefund: any,
+    expected: {
+      tenantId: string;
+      paymentId: string;
+      invoiceId: string;
+      providerPaymentId: string;
+      provider: string;
+    },
+  ): void {
+    if (!existingRefund) return;
+
+    const associationMatches =
+      existingRefund.tenantId === expected.tenantId &&
+      existingRefund.paymentId === expected.paymentId &&
+      existingRefund.invoiceId === expected.invoiceId &&
+      existingRefund.providerPaymentId === expected.providerPaymentId &&
+      String(existingRefund.provider || '').toUpperCase() === expected.provider.toUpperCase();
+
+    if (!associationMatches) {
+      throw new BadRequestException(
+        'Refund ID is already associated with a different payment',
+      );
+    }
+  }
+
   private async applyConfirmedRefundTx(
     tx: any,
     params: {
@@ -1236,6 +1262,13 @@ export class PaymentsService {
 
     const existingRefund = await tx.paymentRefund.findFirst({
       where: { providerRefundId, tenantId },
+    });
+    this.assertRefundAssociation(existingRefund, {
+      tenantId,
+      paymentId: payment.id,
+      invoiceId: invoice.id,
+      providerPaymentId,
+      provider,
     });
 
     if (existingRefund?.status === RefundStatus.PROCESSED) {
@@ -2754,9 +2787,10 @@ export class PaymentsService {
             throw new BadRequestException('Refund webhook is missing provider payment ID');
           }
 
-          const refundCurrency = (verificationResult.currency || invoice.currency || 'INR')
-            .trim()
-            .toUpperCase();
+          const refundCurrency = String(verificationResult.currency || '').trim().toUpperCase();
+          if (!refundCurrency) {
+            throw new BadRequestException('Refund webhook is missing currency');
+          }
           if (refundCurrency !== invoice.currency.toUpperCase()) {
             throw new BadRequestException(
               `Webhook refund currency mismatch: expected ${invoice.currency}, received ${refundCurrency}`,
@@ -2776,11 +2810,24 @@ export class PaymentsService {
             },
           });
 
+          if (!settledPayment) {
+            throw new BadRequestException(
+              `Cannot process refund ${providerRefundId} before payment ${providerPaymentId} settlement is recorded`,
+            );
+          }
+
           if (verificationResult.status === 'REFUND_PENDING') {
             let alreadyProcessed = false;
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
                 where: { providerRefundId, tenantId },
+              });
+              this.assertRefundAssociation(existingRefund, {
+                tenantId,
+                paymentId: settledPayment.id,
+                invoiceId: invoice.id,
+                providerPaymentId,
+                provider: normalizedProvider,
               });
               if (existingRefund?.status === RefundStatus.PROCESSED) {
                 alreadyProcessed = true;
@@ -2826,6 +2873,13 @@ export class PaymentsService {
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
                 where: { providerRefundId, tenantId },
+              });
+              this.assertRefundAssociation(existingRefund, {
+                tenantId,
+                paymentId: settledPayment.id,
+                invoiceId: invoice.id,
+                providerPaymentId,
+                provider: normalizedProvider,
               });
               if (existingRefund?.status === RefundStatus.PROCESSED) {
                 alreadyProcessed = true;
@@ -2893,12 +2947,6 @@ export class PaymentsService {
           }
 
           // REFUND_PROCESSED: Never restore balances unless the payment settlement has already been recorded!
-          if (!settledPayment) {
-            throw new BadRequestException(
-              `Cannot process refund ${providerRefundId} before payment ${providerPaymentId} settlement is recorded`,
-            );
-          }
-
           const refundAmount = Number(verificationResult.amount);
 
           const refundOutcome = await this.applyConfirmedRefundTx(tx, {
