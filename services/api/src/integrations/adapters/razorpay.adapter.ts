@@ -669,12 +669,11 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
       paymentLinkId: linkEntity.id || eventData?.paymentLinkId,
       invoiceNumber,
       amount,
-      currency:
-        (isRefundEvent ? refundEntity.currency : undefined) ||
-        paymentEntity.currency ||
-        linkEntity.currency ||
-        orderEntity.currency ||
-        'INR',
+      currency: isRefundEvent
+        ? String(refundEntity.currency || '').trim().toUpperCase()
+        : String(paymentEntity.currency || linkEntity.currency || orderEntity.currency || '')
+            .trim()
+            .toUpperCase(),
       status,
       metadata:
         eventData?.notes ||
