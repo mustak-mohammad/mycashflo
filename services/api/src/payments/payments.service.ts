@@ -3326,9 +3326,16 @@ export class PaymentsService {
           (this.prisma as any).paymentRefund?.findFirst
         ) {
           const concurrentRefund = await (this.prisma as any).paymentRefund.findFirst({
-            where: { providerRefundId, tenantId: anchorPayment.tenantId },
+            where: { providerRefundId },
           });
           if (concurrentRefund) {
+            this.assertRefundAssociation(concurrentRefund, {
+              tenantId: anchorPayment.tenantId,
+              paymentId: anchorPayment.id,
+              invoiceId: anchorPayment.invoiceId,
+              providerPaymentId: providerPaymentId || '',
+              provider: normalizedProvider,
+            });
             return {
               received: true,
               processed: true,
