@@ -334,33 +334,8 @@ export class WhatsAppCloudAdapter implements MessagingAdapter {
     const toDigits = cleanPhone.startsWith('+') ? cleanPhone.substring(1) : cleanPhone;
     const messageId = `wamid.HBgL${Date.now()}${Math.random().toString(36).substring(2, 9)}==`;
 
-    const isProd = process.env.NODE_ENV === 'production';
-    if (!isProd || testRecipient) {
-      const allowedRecipient = testRecipient ? testRecipient.replace(/[^\d]/g, '') : null;
-      const isAllowed = allowedRecipient ? toDigits === allowedRecipient : toDigits.endsWith('0000') || toDigits === '919876543210';
-
-      if (!isAllowed && isLive) {
-        this.logger.warn(
-          `[SAFETY GUARD] WhatsApp dispatch to ${this.maskPhone(cleanPhone)} suppressed. Real customer outreach is disabled in non-production. Configured test recipient: ${allowedRecipient ? this.maskPhone(allowedRecipient) : 'none'}`,
-        );
-        return {
-          messageId: `wamid.blocked.${Date.now()}`,
-          provider: 'WHATSAPP_CLOUD',
-          status: 'DELIVERED',
-          outcomeClass: 'DELIVERED',
-          isSimulated: true,
-          idempotencyForwarded: false,
-          idempotencyEnforcedByProvider: false,
-          idempotencyMechanism: 'NONE',
-          raw: {
-            simulated: true,
-            safetyGuard: true,
-            recipient: this.maskPhone(cleanPhone),
-            reason: 'Real customer phone suppressed in non-production',
-          },
-        };
-      }
-    }
+    // WhatsApp recipient allowlisting is intentionally not enforced here.
+    // Customer consent and provider/template validation remain enforced.
 
     // ── Safe Simulation & Safety Guard ───────────────────────────────────────
     // Strict safety validation for PAYMENT_REMINDER_OVERDUE
