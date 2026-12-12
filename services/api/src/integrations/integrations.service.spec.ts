@@ -420,7 +420,8 @@ describe('Phase 7 Integrations Unit Tests', () => {
 
         expect(fetchSpy).toHaveBeenCalledOnce();
         expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).to).toBe('919123456789');
-        expect(result.status).toBe('DELIVERED');
+        // Meta accepted the message for processing. Delivery is confirmed later by webhook.
+        expect(result.status).toBe('SENT');
         expect(result.isSimulated).toBe(false);
       } finally {
         fetchSpy.mockRestore();
