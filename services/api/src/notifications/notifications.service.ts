@@ -1819,6 +1819,68 @@ export class NotificationsService {
     return { status: 'ok', processed: 0, updated: 0 };
   }
 
+
+  async handleSmsWebhook(tenantId: string, payload: any, signature: string) {
+    if (!tenantId || !this.integrations?.sms || !this.integrations?.getRawConfig) {
+      throw new BadRequestException('SMS webhook is not configured');
+    }
+    const config = await this.integrations.getRawConfig(tenantId, 'SMS_GATEWAY');
+    const authToken = typeof config?.authToken === 'string' ? config.authToken : '';
+    if (!authToken || !this.integrations.sms.verifyWebhookSignature(payload, signature, authToken)) {
+      throw new BadRequestException('Invalid SMS webhook signature');
+    }
+
+    const events = this.integrations.sms.parseWebhook(payload);
+    let updated = 0;
+    for (const ev of events) {
+      const notif = await this.prisma.notification.findFirst({
+        where: {
+          tenantId,
+          channel: NotificationChannel.SMS,
+          payload: { path: ['providerMessageId'], equals: ev.messageId },
+        },
+      });
+      if (!notif) continue;
+
+      const currentPayload = (notif.payload as Record<string, any>) || {};
+      const previous = currentPayload.deliveryStatus;
+      if (previous === ev.status || (previous === 'DELIVERED' && ev.status === 'SENT')) continue;
+
+      let nextStatus = notif.status;
+      if (ev.status === 'FAILED') {
+        if (notif.status !== NotifStatus.DELIVERED) nextStatus = NotifStatus.FAILED;
+      } else if (ev.status === 'SENT' && notif.status === NotifStatus.QUEUED) {
+        nextStatus = NotifStatus.SENT;
+      } else if (ev.status === 'DELIVERED' || ev.status === 'READ') {
+        nextStatus = NotifStatus.DELIVERED;
+      }
+
+      await this.prisma.notification.update({
+        where: { id: notif.id },
+        data: {
+          status: nextStatus,
+          failReason: ev.error ? this.sanitizeSecretString(ev.error) : notif.failReason,
+          payload: {
+            ...currentPayload,
+            deliveryStatus: ev.status,
+            ...(ev.status === 'DELIVERED' ? { deliveredAt: ev.timestamp.toISOString() } : {}),
+            ...(ev.errorCode ? { providerErrorCode: ev.errorCode } : {}),
+          },
+        },
+      });
+      updated++;
+      await this.auditLogs.log({
+        tenantId: notif.tenantId,
+        userId: 'SYSTEM',
+        action: 'notification.status_updated',
+        entityType: 'Notification',
+        entityId: notif.id,
+        metadata: { messageId: ev.messageId, status: ev.status, channel: 'SMS' },
+      });
+    }
+    return { status: 'ok', processed: events.length, updated };
+  }
+
   async handleEmailWebhook(payload: any, signature: string) {
     if (this.integrations?.email) {
       const isValid = this.integrations.email.verifyWebhookSignature(payload, signature);
