@@ -282,7 +282,8 @@ export class SmsGatewayAdapter implements MessagingAdapter {
     const messageId = payload?.MessageSid || payload?.messageId || payload?.id || `sms_${Date.now()}`;
     const rawStatus = (payload?.MessageStatus || payload?.status || 'delivered').toLowerCase();
 
-    let status: 'DELIVERED' | 'READ' | 'FAILED' = 'DELIVERED';
+    let status: 'SENT' | 'DELIVERED' | 'READ' | 'FAILED' = 'SENT';
+    if (['delivered'].includes(rawStatus)) status = 'DELIVERED';
     if (['failed', 'undelivered'].includes(rawStatus)) status = 'FAILED';
     if (['read'].includes(rawStatus)) status = 'READ';
 
