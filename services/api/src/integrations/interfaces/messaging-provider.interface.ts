@@ -45,7 +45,7 @@ export interface InboundMessageEvent {
 export interface MessagingAdapter {
   send(input: SendMessageInput, config?: any): Promise<SendMessageOutput>;
   verifyWebhookChallenge?(mode: string, token: string, challenge: string, configuredToken: string): string | null;
-  verifyWebhookSignature(payload: any, signature: string, secret?: string): boolean;
+  verifyWebhookSignature(payload: any, signature: string, secret?: string, callbackUrl?: string): boolean;
   parseWebhook(payload: any): WebhookStatusEvent[];
   parseInboundMessages?(payload: any): InboundMessageEvent[];
 }
