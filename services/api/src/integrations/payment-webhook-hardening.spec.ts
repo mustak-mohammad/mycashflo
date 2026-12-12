@@ -840,6 +840,27 @@ describe('Payment Webhook Hardening Specifications', () => {
       const failRes = await razorpay.verifyWebhook(failEvt.body, failEvt.sig, secret, failEvt.raw);
       expect(failRes.status).toBe('REFUND_FAILED');
       expect(failRes.providerRefundId).toBe('rfnd_Fl1');
+
+      const missingCurrencyEvt = signEvt({
+        event: 'refund.created',
+        payload: {
+          refund: {
+            entity: {
+              id: 'rfnd_NoCurrency1',
+              payment_id: 'pay_Orig1',
+              amount: 100000,
+              status: 'pending',
+            },
+          },
+        },
+      });
+      const missingCurrencyRes = await razorpay.verifyWebhook(
+        missingCurrencyEvt.body,
+        missingCurrencyEvt.sig,
+        secret,
+        missingCurrencyEvt.raw,
+      );
+      expect(missingCurrencyRes.currency).toBe('');
     });
 
     it('should surface HTTP non-2xx and network failures cleanly and support fetchOrderByReceipt & fetchPaymentRefunds', async () => {
