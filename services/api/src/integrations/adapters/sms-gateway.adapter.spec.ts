@@ -13,6 +13,7 @@ describe('SmsGatewayAdapter', () => {
   afterEach(() => {
     process.env = originalEnv;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('Simulation Mode & Delivery Disabled Policy', () => {
@@ -92,9 +93,16 @@ describe('SmsGatewayAdapter', () => {
       process.env.SMS_DELIVERY_ENABLED = 'true';
       process.env.SMS_TEST_RECIPIENT = '919618954429';
 
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 201,
+        json: async () => ({ sid: 'SM1234567890', status: 'queued' }),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
       const result = await adapter.send(
         {
-          to: '919618954429',
+          to: '+919618954429',
           recipientName: 'Test Recipient',
           template: 'PAYMENT_REMINDER_OVERDUE',
           message: 'Invoice overdue reminder',
@@ -105,14 +113,17 @@ describe('SmsGatewayAdapter', () => {
           accountSid: 'AC_test_account_sid_123',
           authToken: 'auth_token_secret_xyz',
           provider: 'TWILIO',
-          senderId: 'MCASHF',
+          senderId: '+15005550006',
           templateId: 'DLT-110716-DEMO',
         },
       );
 
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][0]).toContain('/Accounts/AC_test_account_sid_123/Messages.json');
+      expect(fetchMock.mock.calls[0][1].method).toBe('POST');
       expect(result.status).toBe('SENT');
       expect(result.isSimulated).toBe(false);
-      expect(result.messageId).toMatch(/^sms_live_/);
+      expect(result.messageId).toBe('SM1234567890');
       expect(result.provider).toBe('TWILIO');
       expect(result.error).toBeUndefined();
     });
