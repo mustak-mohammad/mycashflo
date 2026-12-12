@@ -135,10 +135,101 @@ export class SmsGatewayAdapter implements MessagingAdapter {
     }
 
     try {
-      // NOTE: SMS gateway adapter does not yet implement provider-enforced idempotency;
-      // callers must never rely on SMS provider deduplication.
+      if (provider !== 'TWILIO') {
+        return {
+          messageId: `sms_unsupported_${Date.now()}`,
+          provider,
+          status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
+          isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
+          error: `Unsupported SMS provider: ${provider}. Only TWILIO is currently implemented.`,
+          raw: { unsupportedProvider: provider },
+        };
+      }
+
+      const from = config.senderId || process.env.TWILIO_FROM_NUMBER;
+      if (!from) {
+        return {
+          messageId: `sms_no_sender_${Date.now()}`,
+          provider,
+          status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
+          isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
+          error: 'Twilio sender is missing. Configure a Twilio phone number in senderId or TWILIO_FROM_NUMBER.',
+          raw: { missingSender: true },
+        };
+      }
+      if (!/^\\+?[1-9]\\d{7,14}$/.test(cleanPhone)) {
+        return {
+          messageId: `sms_invalid_to_${Date.now()}`,
+          provider,
+          status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
+          isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
+          error: 'Recipient phone number must be a valid international number.',
+          raw: { invalidRecipient: true },
+        };
+      }
+
+      const auth = Buffer.from(`${config.accountSid}:${config.authToken}`).toString('base64');
+      const body = new URLSearchParams({ To: cleanPhone, From: from, Body: input.message });
+      const response = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(config.accountSid)}/Messages.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: body.toString(),
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      const responseBody: any = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const safeMessage = this.sanitizeSecretString(
+          responseBody?.message || `Twilio request failed with HTTP ${response.status}`,
+        );
+        this.logger.warn(`Twilio SMS rejected: ${safeMessage}`);
+        return {
+          messageId: responseBody?.sid || `sms_rejected_${Date.now()}`,
+          provider,
+          status: 'FAILED',
+          outcomeClass: 'CONFIRMED_NOT_SENT',
+          isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
+          error: safeMessage,
+          raw: { httpStatus: response.status, providerCode: responseBody?.code },
+        };
+      }
+      if (!responseBody?.sid) {
+        return {
+          messageId: `sms_uncertain_${Date.now()}`,
+          provider,
+          status: 'FAILED',
+          outcomeClass: 'UNCERTAIN',
+          isSimulated: false,
+          idempotencyForwarded: false,
+          idempotencyEnforcedByProvider: false,
+          idempotencyMechanism: 'NONE',
+          error: 'Twilio accepted an incomplete response without a message SID. Reconcile before retrying.',
+          raw: { ambiguousOutcome: true, httpStatus: response.status },
+        };
+      }
       return {
-        messageId: `sms_live_${Date.now()}`,
+        messageId: responseBody.sid,
         provider,
         status: 'SENT',
         outcomeClass: 'SENT',
@@ -147,10 +238,10 @@ export class SmsGatewayAdapter implements MessagingAdapter {
         idempotencyEnforcedByProvider: false,
         idempotencyMechanism: 'NONE',
         raw: {
-          to: cleanPhone,
-          senderId: config.senderId || 'MCASHF',
-          dltEntityId: config.entityId,
-          dltTemplateId: config.templateId,
+          to: this.maskPhone(cleanPhone),
+          from: this.maskPhone(from),
+          providerStatus: responseBody.status,
+          providerMessageId: responseBody.sid,
         },
       };
     } catch (err: any) {
