@@ -2722,6 +2722,25 @@ export class PaymentsService {
         });
         const auditActorId = systemUser?.id || invoice.tenant?.id || tenantId;
 
+        // Razorpay supplies the settled/refunded amount in minor units. Never infer a
+        // financial amount from the current invoice balance or full payment amount.
+        // Missing amounts must be reconciled from the provider, not guessed locally.
+        if (
+          normalizedProvider === 'RAZORPAY' &&
+          (verificationResult.status === 'COMPLETED' ||
+            verificationResult.status === 'REFUND_PENDING' ||
+            verificationResult.status === 'REFUND_PROCESSED' ||
+            verificationResult.status === 'REFUND_FAILED') &&
+          (verificationResult.amount === undefined ||
+            verificationResult.amount === null ||
+            !Number.isFinite(Number(verificationResult.amount)) ||
+            Number(verificationResult.amount) <= 0)
+        ) {
+          throw new BadRequestException(
+            'Razorpay webhook is missing a valid payment or refund amount',
+          );
+        }
+
         // 5b. Explicit Refund Webhook Handling BEFORE payment idempotency short-circuit (C2)
         if (
           verificationResult.status === 'REFUND_PENDING' ||
@@ -2880,10 +2899,7 @@ export class PaymentsService {
             );
           }
 
-          const refundAmount =
-            verificationResult.amount !== undefined && verificationResult.amount !== null
-              ? Number(verificationResult.amount)
-              : Number(settledPayment.amount);
+          const refundAmount = Number(verificationResult.amount);
 
           const refundOutcome = await this.applyConfirmedRefundTx(tx, {
             tenantId,
@@ -3167,10 +3183,7 @@ export class PaymentsService {
           );
         }
 
-        const paidAmount =
-          verificationResult.amount !== undefined && verificationResult.amount !== null
-            ? Number(verificationResult.amount)
-            : Number(invoice.outstanding);
+        const paidAmount = Number(verificationResult.amount);
 
         if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
           throw new BadRequestException('Invalid webhook payment amount');
