@@ -55,6 +55,22 @@ describe('Payment Webhook Hardening Specifications', () => {
       expect(simResult.isValid).toBe(false);
     });
 
+    it('should reject production webhook verification when exact raw body is missing', async () => {
+      process.env.NODE_ENV = 'production';
+      const secret = 'rzp_whsec_raw_body_required';
+      process.env.RAZORPAY_WEBHOOK_SECRET = secret;
+      const payload = { event: 'payment_link.paid', invoiceNumber: 'INV-RAW-001' };
+      const signature = crypto
+        .createHmac('sha256', secret)
+        .update(JSON.stringify(payload))
+        .digest('hex');
+
+      const result = await razorpay.verifyWebhook(payload, signature, secret);
+
+      expect(result.isValid).toBe(false);
+      expect(result.status).toBe('FAILED');
+    });
+
     it('should reject invalid signatures with secret configured', async () => {
       const secret = 'rzp_whsec_test_secret_123';
       const payload = { event: 'payment_link.paid', invoiceNumber: 'INV-101' };
