@@ -1261,7 +1261,7 @@ export class PaymentsService {
     );
 
     const existingRefund = await tx.paymentRefund.findFirst({
-      where: { providerRefundId, tenantId },
+      where: { providerRefundId },
     });
     this.assertRefundAssociation(existingRefund, {
       tenantId,
@@ -2820,7 +2820,7 @@ export class PaymentsService {
             let alreadyProcessed = false;
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
-                where: { providerRefundId, tenantId },
+                where: { providerRefundId },
               });
               this.assertRefundAssociation(existingRefund, {
                 tenantId,
@@ -2872,7 +2872,7 @@ export class PaymentsService {
             let alreadyProcessed = false;
             if (settledPayment && (tx as any).paymentRefund) {
               const existingRefund = await (tx as any).paymentRefund.findFirst({
-                where: { providerRefundId, tenantId },
+                where: { providerRefundId },
               });
               this.assertRefundAssociation(existingRefund, {
                 tenantId,
