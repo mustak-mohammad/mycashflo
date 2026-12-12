@@ -611,16 +611,16 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
     const isRefundEvent = typeof event === 'string' && event.startsWith('refund.');
 
     const amount = isRefundEvent
-      ? refundEntity.amount !== undefined
+      ? refundEntity.amount !== undefined && refundEntity.amount !== null
         ? Number(refundEntity.amount) / 100
         : undefined
-      : paymentEntity.amount
+      : paymentEntity.amount !== undefined && paymentEntity.amount !== null
         ? Number(paymentEntity.amount) / 100
-        : linkEntity.amount
+        : linkEntity.amount !== undefined && linkEntity.amount !== null
           ? Number(linkEntity.amount) / 100
-          : orderEntity.amount_paid
+          : orderEntity.amount_paid !== undefined && orderEntity.amount_paid !== null
             ? Number(orderEntity.amount_paid) / 100
-            : orderEntity.amount
+            : orderEntity.amount !== undefined && orderEntity.amount !== null
               ? Number(orderEntity.amount) / 100
               : undefined;
 
