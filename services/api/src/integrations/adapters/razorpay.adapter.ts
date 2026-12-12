@@ -539,9 +539,14 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
       };
     }
 
-    // In production, or whenever no valid secret is configured outside explicit simulation, fail closed
-    if (isProd && !hasValidSecret) {
-      this.logger.warn('Razorpay webhook secret is missing or placeholder in production environment');
+    // Production signatures must use the exact bytes received over HTTP.
+    // Re-serializing parsed JSON is not equivalent and can create signature ambiguity.
+    if (isProd && (!hasValidSecret || rawBody === undefined || rawBody === null)) {
+      this.logger.warn(
+        !hasValidSecret
+          ? 'Razorpay webhook secret is missing or placeholder in production environment'
+          : 'Razorpay webhook raw body is missing in production environment',
+      );
       return {
         isValid: false,
         event: 'unknown',
@@ -551,7 +556,7 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
 
     let isValid = false;
     const bodyToVerify =
-      rawBody !== undefined
+      rawBody !== undefined && rawBody !== null
         ? Buffer.isBuffer(rawBody)
           ? rawBody.toString('utf8')
           : String(rawBody)
